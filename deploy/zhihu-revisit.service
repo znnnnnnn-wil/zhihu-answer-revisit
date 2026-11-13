@@ -1,0 +1,24 @@
+[Unit]
+Description=Zhihu answer revisit test backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zhihu-revisit
+Group=zhihu-revisit
+WorkingDirectory=/opt/zhihu-answer-revisit
+EnvironmentFile=/etc/zhihu-revisit/server.env
+ExecStart=/opt/zhihu-answer-revisit/.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 18080 --workers 1
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zhihu-revisit
+
+[Install]
+WantedBy=multi-user.target
