@@ -6,7 +6,8 @@
   "scripts": {
     "postinstall": "wxt prepare",
     "build": "wxt build",
-    "check": "vue-tsc --noEmit"
+    "check": "vue-tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "vue": "^3.5.0"

@@ -35,6 +35,7 @@ export type SharedCorrection = Correction & {
 
 export interface SelectedCorrection {
   correction: SharedCorrection;
+  serviceUrl: string;
   url?: string;
   timestamp: number;
 }
@@ -49,13 +50,13 @@ export interface AnalysisRequest {
 
 export type ApiRequest =
   | { type: 'corrections'; url: string }
-  | { type: 'analyze'; input: AnalysisRequest }
-  | { type: 'share'; correction: Omit<SharedCorrection, 'id' | 'verificationStatus'> };
+  | { type: 'analyze'; serviceUrl: string; input: AnalysisRequest }
+  | { type: 'share'; serviceUrl: string; correction: Omit<SharedCorrection, 'id' | 'verificationStatus'> };
 
 export type PageRequest =
   | { type: 'page-content' }
   | { type: 'filter-corrections'; corrections: SharedCorrection[] }
-  | { type: 'show-findings'; url: string; findings: Finding[] }
+  | { type: 'show-findings'; url: string; serviceUrl: string; findings: Finding[] }
   | { type: 'refresh-corrections' };
 
 export function isZhihuContent(value: string): boolean {

@@ -1,0 +1,170 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { setImmediate } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
+import test from 'node:test';
+import ts from 'typescript';
+import { compileScript, parse } from 'vue/compiler-sfc';
+
+function load(file, imports = {}, globals = {}) {
+  let source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+  if (file.endsWith('.vue')) source = compileScript(parse(source).descriptor, { id: 'regression' }).content;
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const exports = {};
+  runInNewContext(code, { exports, URL, URLSearchParams, AbortSignal, console,
+    require: name => { if (!(name in imports)) throw new Error('Unexpected import: ' + name); return imports[name]; }, ...globals });
+  return exports;
+}
+const config = load('src/backend-config.ts');
+const protocol = load('src/protocol.ts');
+const A = 'https://a.example/revisit';
+const B = 'https://b.example';
+const url = 'https://zhuanlan.zhihu.com/p/123';
+const finding = { segmentId: 'one', quote: 'old text', summary: 'changed', affectedVersions: '2+', suggestion: 'new text', evidenceUrl: 'https://docs.example' };
+const correction = { ...finding, id: 'one', sourceUrl: url };
+const defer = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+async function flush() { for (let i = 0; i < 4; i++) await setImmediate(); }
+
+function harness() {
+  const listeners = new Set();
+  const store = { backendUrl: A };
+  const calls = [];
+  const browser = {
+    storage: {
+      local: { get: async () => ({ ...store }), set: async value => { Object.assign(store, value); } },
+      session: { get: async () => ({}), remove: async () => {} },
+      onChanged: { addListener: cb => listeners.add(cb), removeListener: cb => listeners.delete(cb) },
+    },
+    permissions: { request: async () => true, contains: async () => true },
+    runtime: { onMessage: { addListener: cb => { browser.message = cb; }, removeListener: () => {} },
+      sendMessage: async message => { calls.push(message); return { corrections: [], findings: [] }; } },
+    tabs: { query: async () => [{ id: 1, url }],
+      sendMessage: async (_id, message) => message.type === 'page-content'
+        ? { url, title: 'Tutorial', segments: [{ id: 'one', text: 'old text' }], selection: '' } : [],
+      onUpdated: { addListener() {}, removeListener() {} }, onActivated: { addListener() {}, removeListener() {} } },
+    sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
+  };
+  return { browser, store, calls, change: backendUrl => {
+    store.backendUrl = backendUrl;
+    for (const cb of listeners) cb({ backendUrl: { newValue: backendUrl } }, 'local');
+  } };
+}
+async function view(file, h) {
+  const mounts = [];
+  const vue = { defineComponent: value => value, ref: value => ({ value }), watch() {},
+    onMounted: cb => mounts.push(cb), onUnmounted() {} };
+  const component = load(file, { vue, 'wxt/browser': { browser: h.browser },
+    '../../src/backend-config': config, '../../src/protocol': protocol });
+  const state = component.default.setup({}, { expose() {} });
+  for (const cb of mounts) await cb();
+  await flush();
+  return state;
+}
+
+test('地址校验保留路径前缀，拒绝非 HTTPS 云端、凭据和参数', () => {
+  assert.equal(config.normalizeBackendUrl(' https://api.example/revisit/// '), 'https://api.example/revisit');
+  for (const local of ['http://127.0.0.1:8000', 'http://localhost:9000']) assert.equal(config.normalizeBackendUrl(local), local);
+  assert.equal(config.backendPermission('https://api.example:8443/revisit'), 'https://api.example/*');
+  for (const bad of ['', 'garbage', 'http://api.example', 'file:///tmp/a', 'https://u:p@api.example', 'https://api.example?', 'https://api.example#', 'https://api.example?k=1']) {
+    assert.throws(() => config.normalizeBackendUrl(bad));
+  }
+});
+
+test('后台使用保存的服务与固定路由，拒绝过期分享和缺少站点权限的请求', async () => {
+  const h = harness();
+  const fetched = [];
+  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config }, {
+    defineBackground: cb => cb(), fetch: async (address, options) => { fetched.push({ address, options }); return { ok: true, json: async () => ({ corrections: [] }) }; },
+  });
+  const request = message => new Promise(resolve => h.browser.message(message, {}, resolve));
+  await request({ type: 'corrections', url });
+  assert.equal(fetched[0].address, A + '/api/corrections?' + new URLSearchParams({ url }));
+  h.change(B);
+  assert.match((await request({ type: 'share', serviceUrl: A, correction })).error, /已切换/);
+  assert.match((await request({ type: 'analyze', serviceUrl: A, input: {} })).error, /已切换/);
+  assert.equal(fetched.length, 1);
+  await request({ type: 'corrections', url });
+  assert.ok(fetched[1].address.startsWith(B + '/api/'));
+  h.browser.permissions.contains = async () => false;
+  assert.match((await request({ type: 'corrections', url })).error, /权限/);
+  assert.equal(fetched.length, 2);
+});
+
+test('拒绝授权不保存；允许后规范化地址并保存；支持恢复本机', async () => {
+  const h = harness();
+  const state = await view('entrypoints/options/App.vue', h);
+  state.address.value = B + '/';
+  h.browser.permissions.request = async () => false;
+  await state.save();
+  assert.equal(h.store.backendUrl, A);
+  assert.match(state.status.value, /原设置已保留/);
+  h.browser.permissions.request = async permission => { assert.equal(permission.origins[0], 'https://b.example/*'); return true; };
+  await state.save();
+  assert.equal(h.store.backendUrl, B);
+  state.address.value = config.DEFAULT_BACKEND_URL;
+  h.browser.permissions.request = async () => true;
+  await state.save();
+  assert.equal(h.store.backendUrl, config.DEFAULT_BACKEND_URL);
+});
+
+test('切换服务后丢弃晚到的分析、分享和原文标记消息', async () => {
+  const h = harness();
+  const pending = defer();
+  h.browser.runtime.sendMessage = message => { h.calls.push(message); return message.type === 'analyze' ? pending.promise : Promise.resolve({ corrections: [] }); };
+  const state = await view('entrypoints/sidepanel/App.vue', h);
+  const analyzing = state.analyze(false);
+  await flush();
+  assert.equal(h.calls.find(message => message.type === 'analyze').serviceUrl, A);
+  h.change(B);
+  await flush();
+  pending.resolve({ findings: [finding] });
+  await analyzing;
+  assert.equal(state.findings.value.length, 0);
+  assert.equal(state.serviceUrl.value, B);
+  const sharing = defer();
+  h.browser.runtime.sendMessage = () => sharing.promise;
+  const shared = state.share(0, finding);
+  h.change(A);
+  h.browser.runtime.sendMessage = async () => ({ corrections: [] });
+  await flush();
+  sharing.resolve({ correction });
+  await shared;
+  assert.equal(state.sharedFindings.value.size, 0);
+  assert.match(state.status.value, /已切换/);
+});
+
+test('切换时挂起的原文勘误选择不能重新出现', async () => {
+  const h = harness();
+  const selected = defer();
+  h.browser.storage.session.get = () => selected.promise;
+  const state = await view('entrypoints/sidepanel/App.vue', h);
+  h.change(B);
+  selected.resolve({ 'correction-1': { correction, serviceUrl: A, url, timestamp: Date.now() } });
+  await flush();
+  assert.equal(state.selectedCorrection.value, null);
+});
+
+test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置同步', async () => {
+  const h = harness();
+  const renders = [];
+  const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
+    '../src/protocol': protocol, '../src/markers.css': {}, '../src/content': {
+      findCorrectionTarget: () => true, readContentBlocks: () => [], renderCorrections: rows => renders.push(rows),
+    } }, { defineContentScript: value => value, location: { href: url }, document: { body: {} },
+    window: { setTimeout, getSelection: () => null }, clearTimeout,
+    MutationObserver: class { observe() {} disconnect() {} } });
+  script.default.main({ addEventListener() {}, onInvalidated() {} });
+  await flush();
+  const send = message => { let response; h.browser.message(message, {}, value => { response = value; }); return response; };
+  send({ type: 'show-findings', serviceUrl: A, url, findings: [finding] });
+  assert.equal(renders.at(-1).length, 1);
+  const stored = defer();
+  h.browser.storage.local.get = () => stored.promise;
+  h.change(B);
+  assert.equal(renders.at(-1).length, 0);
+  assert.equal(send({ type: 'show-findings', serviceUrl: A, url, findings: [finding] }).applied, false);
+  send({ type: 'refresh-corrections' });
+  stored.resolve({ backendUrl: B });
+  await flush();
+  assert.equal(send({ type: 'show-findings', serviceUrl: B, url, findings: [finding] }).applied, true);
+});
