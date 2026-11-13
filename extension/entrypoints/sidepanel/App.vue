@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue';
 import { browser } from 'wxt/browser';
 import { isZhihuContent } from '../../src/protocol';
+import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../../src/backend-config';
 import type { AnalysisResult, Finding, PageContent, SelectedCorrection, SharedCorrection } from '../../src/protocol';
 
 const page = ref<PageContent | null>(null);
@@ -18,6 +19,7 @@ const connection = ref('');
 const busy = ref(false);
 const sharing = ref<number | null>(null);
 const sharedFindings = ref(new Set<number>());
+const serviceUrl = ref(DEFAULT_BACKEND_URL);
 let refreshNumber = 0;
 let activeAnalysis = 0;
 
@@ -40,11 +42,12 @@ function stopAnalysis() {
   status.value = '已停止检查，保留已完成的结果。';
 }
 
-async function loadSelected(tabId: number, url: string) {
+async function loadSelected(tabId: number, url: string, run: number) {
   const key = 'correction-' + tabId;
   const result = await browser.storage.session.get(key);
+  if (run !== refreshNumber) return;
   const marker = result[key] as SelectedCorrection | undefined;
-  if (marker?.url === url && Date.now() - marker.timestamp < 30_000) {
+  if (marker?.url === url && marker.serviceUrl === serviceUrl.value && Date.now() - marker.timestamp < 30_000) {
     showCorrection(marker.correction);
     await browser.storage.session.remove(key);
   }
@@ -52,6 +55,9 @@ async function loadSelected(tabId: number, url: string) {
 
 async function refresh() {
   const run = ++refreshNumber;
+  const stored = await browser.storage.local.get(BACKEND_URL_KEY);
+  if (run !== refreshNumber) return;
+  serviceUrl.value = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   if (run !== refreshNumber) return;
   if (tab?.id === undefined || !tab.url || !isZhihuContent(tab.url)) {
@@ -103,7 +109,7 @@ async function refresh() {
     shared.value = [];
   }
   connection.value = result?.error ?? '';
-  await loadSelected(tabId, current.url);
+  await loadSelected(tabId, current.url, run);
 }
 
 async function analyze(withError: boolean) {
@@ -120,6 +126,7 @@ async function analyze(withError: boolean) {
     return;
   }
   const run = ++activeAnalysis;
+  const backend = serviceUrl.value;
   busy.value = true;
   findings.value = [];
   sharedFindings.value = new Set();
@@ -153,14 +160,14 @@ async function analyze(withError: boolean) {
       ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
       ...(sourceExcerpt.value.trim() ? { evidence: [{ url: sourceUrl.value.trim(), excerpt: sourceExcerpt.value.trim() }] } : {}),
     };
-    await browser.tabs.sendMessage(tabId, { type: 'show-findings', url: latest.url, findings: [] });
+    await browser.tabs.sendMessage(tabId, { type: 'show-findings', serviceUrl: backend, url: latest.url, findings: [] });
     const coverageNotes = new Set<string>();
     let checked = 0;
     for (const segmentsBatch of batches) {
       if (run !== activeAnalysis) return;
       status.value = `正在检查第 ${checked + 1}–${checked + segmentsBatch.length} 段，共 ${segments.length} 段…`;
       const result: (AnalysisResult & { error?: string }) = await browser.runtime.sendMessage({
-        type: 'analyze', input: { sourceUrl: latest.url, segments: segmentsBatch, ...context },
+        type: 'analyze', serviceUrl: backend, input: { sourceUrl: latest.url, segments: segmentsBatch, ...context },
       });
       if (run !== activeAnalysis) return;
       if (result.error) {
@@ -171,8 +178,9 @@ async function analyze(withError: boolean) {
       const existing = new Set(findings.value.map(item => item.segmentId + ':' + item.quote));
       findings.value = [...findings.value, ...result.findings.filter(item => !existing.has(item.segmentId + ':' + item.quote))];
       if (result.message) coverageNotes.add(result.message);
-      await browser.tabs.sendMessage(tabId, { type: 'show-findings', url: latest.url, findings: findings.value });
+      await browser.tabs.sendMessage(tabId, { type: 'show-findings', serviceUrl: backend, url: latest.url, findings: findings.value });
     }
+    if (run !== activeAnalysis) return;
     const omitted = latest.omittedCharacters ? `另有 ${latest.omittedCharacters} 字符超出单次文章上限，尚未检查。` : '';
     status.value = `已检查 ${checked} 段，找到 ${findings.value.length} 处有依据的版本提示。${omitted} ${[...coverageNotes].join(' ')}`.trim();
   } catch {
@@ -186,28 +194,30 @@ async function share(index: number, finding: Finding) {
   const current = page.value;
   const tabId = activeTabId.value;
   if (!current || tabId === undefined || sharing.value !== null) return;
+  const run = activeAnalysis;
+  const stillCurrent = () => run === activeAnalysis && page.value?.url === current.url && activeTabId.value === tabId;
   sharing.value = index;
   try {
     const result = await browser.runtime.sendMessage({
-      type: 'share',
+      type: 'share', serviceUrl: serviceUrl.value,
       correction: {
         sourceUrl: current.url, quote: finding.quote, summary: finding.summary,
         affectedVersions: finding.affectedVersions, suggestion: finding.suggestion,
         evidenceUrl: finding.evidenceUrl, verifiedEnvironment: environment.value.trim() || undefined,
       },
     });
-    if (page.value?.url !== current.url || activeTabId.value !== tabId) return;
+    if (!stillCurrent()) return;
     if (result.error) { status.value = result.error; return; }
     sharedFindings.value = new Set([...sharedFindings.value, index]);
     status.value = '已共享这条勘误。';
     await browser.tabs.sendMessage(tabId, { type: 'refresh-corrections' });
     await refresh();
   } catch {
-    if (page.value?.url === current.url && activeTabId.value === tabId) {
+    if (stillCurrent()) {
       status.value = '共享请求未完成，请检查后端连接。';
     }
   } finally {
-    if (page.value?.url === current.url && activeTabId.value === tabId) sharing.value = null;
+    if (stillCurrent()) sharing.value = null;
   }
 }
 
@@ -218,10 +228,24 @@ function onTabUpdated(tabId: number, change: { url?: string; status?: string }) 
 const onTabActivated = () => { void refresh(); };
 
 const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
+  if (area === 'local' && changes[BACKEND_URL_KEY]) {
+    refreshNumber++;
+    activeAnalysis++;
+    serviceUrl.value = '';
+    busy.value = false;
+    sharing.value = null;
+    findings.value = [];
+    shared.value = [];
+    sharedFindings.value = new Set();
+    selectedCorrection.value = null;
+    status.value = '服务地址已切换，请重新检查教程。';
+    void refresh();
+    return;
+  }
   if (area !== 'session' || activeTabId.value === undefined || !page.value) return;
   const key = 'correction-' + activeTabId.value;
   const marker = changes[key]?.newValue as SelectedCorrection | undefined;
-  if (marker?.correction && marker.url === page.value.url) {
+  if (marker?.correction && marker.url === page.value.url && marker.serviceUrl === serviceUrl.value) {
     showCorrection(marker.correction);
     void browser.storage.session.remove(key);
   }
@@ -249,6 +273,7 @@ onUnmounted(() => {
   <header>
     <span class="brand" aria-hidden="true">回</span>
     <h1>旧答案回访</h1>
+    <button class="link settings" type="button" @click="browser.runtime.openOptionsPage()">服务设置</button>
   </header>
   <main>
     <template v-if="page">
@@ -333,6 +358,7 @@ pre { white-space: pre-wrap; font: inherit; margin: 8px 0; }
 a { color: #1c57ca; font-size: 12px; }
 .row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .link { padding: 0; border: 0; white-space: nowrap; }
+.settings { margin-left: auto; font-size: 12px; }
 .selected { border-color: #9fbaf0; }
 .share { display: block; margin-top: 10px; }
 .item { display: grid; gap: 5px; width: 100%; text-align: left; }

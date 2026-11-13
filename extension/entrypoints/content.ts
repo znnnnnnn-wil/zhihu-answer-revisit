@@ -1,6 +1,7 @@
 import { browser } from 'wxt/browser';
 import { findCorrectionTarget, readContentBlocks, renderCorrections } from '../src/content';
 import { isZhihuContent } from '../src/protocol';
+import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
 import type { Finding, PageContent, PageRequest, SharedCorrection } from '../src/protocol';
 import '../src/markers.css';
 
@@ -51,13 +52,15 @@ export default defineContentScript({
     let shared: SharedCorrection[] = [];
     let findings: SharedCorrection[] = [];
     let generation = 0;
+    let serviceGeneration = 0;
+    let serviceUrl = DEFAULT_BACKEND_URL;
     let renderTimer: number | undefined;
 
     function render() {
       const additional = findings.filter(finding => !shared.some(item => item.quote === finding.quote
         && item.affectedVersions === finding.affectedVersions));
       renderCorrections([...shared, ...additional], correction => {
-        void browser.runtime.sendMessage({ type: 'open-correction', correction }).catch(console.warn);
+        void browser.runtime.sendMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
       });
     }
 
@@ -107,7 +110,7 @@ export default defineContentScript({
         respond(message.corrections.filter(correction => findCorrectionTarget(correction)));
       }
       if (message.type === 'show-findings') {
-        if (message.url !== location.href) { respond({ applied: false }); return; }
+        if (message.url !== location.href || message.serviceUrl !== serviceUrl) { respond({ applied: false }); return; }
         findings = message.findings.map((finding: Finding, index: number) => ({
           ...finding, id: 'preview-' + index, sourceUrl: message.url,
         }));
@@ -121,6 +124,23 @@ export default defineContentScript({
     };
     browser.runtime.onMessage.addListener(listener);
     ctx.onInvalidated(() => browser.runtime.onMessage.removeListener(listener));
-    void refresh();
+    async function reloadService() {
+      const request = ++serviceGeneration;
+      generation++;
+      serviceUrl = '';
+      shared = [];
+      findings = [];
+      render();
+      const stored = await browser.storage.local.get(BACKEND_URL_KEY);
+      if (request !== serviceGeneration) return;
+      serviceUrl = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
+      await refresh();
+    }
+    const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
+      if (area === 'local' && changes[BACKEND_URL_KEY]) void reloadService().catch(console.warn);
+    };
+    browser.storage.onChanged.addListener(onStorageChanged);
+    ctx.onInvalidated(() => { generation++; serviceGeneration++; browser.storage.onChanged.removeListener(onStorageChanged); });
+    void reloadService().catch(console.warn);
   },
 });

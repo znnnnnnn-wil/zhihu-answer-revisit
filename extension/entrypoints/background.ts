@@ -1,7 +1,6 @@
 import { browser } from 'wxt/browser';
 import type { ApiRequest } from '../src/protocol';
-
-const baseUrl = 'http://127.0.0.1:8000';
+import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, backendPermission, normalizeBackendUrl } from '../src/backend-config';
 
 async function callApi(message: ApiRequest) {
   const endpoint = message.type === 'corrections'
@@ -13,6 +12,14 @@ async function callApi(message: ApiRequest) {
     body: JSON.stringify(message.type === 'analyze' ? message.input : message.correction),
   };
   try {
+    const stored = await browser.storage.local.get(BACKEND_URL_KEY);
+    const baseUrl = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
+    if (message.type !== 'corrections' && message.serviceUrl !== baseUrl) {
+      return { error: '服务地址已切换，请重新检查教程后再操作。' };
+    }
+    if (!await browser.permissions.contains({ origins: [backendPermission(baseUrl)] })) {
+      return { error: '缺少服务站点的访问权限，请在服务设置中重新保存地址。' };
+    }
     const response = await fetch(baseUrl + endpoint, {
       ...options, signal: AbortSignal.timeout(message.type === 'analyze' ? 75_000 : 5_000),
     });
@@ -22,7 +29,7 @@ async function callApi(message: ApiRequest) {
     }
     return data;
   } catch {
-    return { error: message.type === 'analyze' ? '分析服务暂时不可用，请稍后重试。' : '无法连接本地勘误服务。' };
+    return { error: '无法连接勘误服务，请检查服务设置中的地址与后端运行状态。' };
   }
 }
 
@@ -38,7 +45,7 @@ export default defineBackground(() => {
       const tabId = sender.tab.id;
       void browser.sidePanel.open({ tabId }).catch(console.warn);
       void browser.storage.session.set({ ['correction-' + tabId]: {
-        correction: message.correction, url: sender.url, timestamp: Date.now(),
+        correction: message.correction, serviceUrl: message.serviceUrl, url: sender.url, timestamp: Date.now(),
       } });
     }
   });
