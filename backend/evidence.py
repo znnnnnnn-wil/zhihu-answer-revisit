@@ -1,0 +1,127 @@
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+import json
+import re
+import time
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+from pydantic import BaseModel, Field, HttpUrl
+
+
+class Evidence(BaseModel):
+    url: HttpUrl
+    excerpt: str = Field(min_length=1, max_length=3000)
+
+
+class SearchQuery(BaseModel):
+    query: str = Field(min_length=1, max_length=240)
+    hosts: list[str] = Field(min_length=1, max_length=3)
+
+
+class SearchPlan(BaseModel):
+    queries: list[SearchQuery] = Field(default_factory=list, max_length=2)
+
+
+OFFICIAL_HOSTS = {
+    "docs.python.org", "docs.pydantic.dev", "pydantic.dev", "pandas.pydata.org",
+    "docs.langchain.com", "fastapi.tiangolo.com", "starlette.dev",
+    "docs.docker.com", "docs.npmjs.com", "nodejs.org", "learn.microsoft.com",
+    "developer.mozilla.org", "vuejs.org", "react.dev", "docs.pytest.org",
+    "flask.palletsprojects.com", "docs.sqlalchemy.org",
+}
+
+
+def known_evidence(text: str) -> list[Evidence]:
+    evidence = []
+    if "collections.Iterable" in text or re.search(r"from\s+collections\s+import[^\n]*\bIterable\b", text):
+        evidence.append(Evidence(
+            url="https://docs.python.org/3.10/whatsnew/3.10.html#removed",
+            excerpt="Python 3.10 removed deprecated aliases to Collections Abstract Base Classes from the collections module. Iterable is available as collections.abc.Iterable. This establishes a version boundary, not whether an entire tutorial has been executed.",
+        ))
+    if "pydantic" in text.lower() and "BaseSettings" in text:
+        evidence.append(Evidence(
+            url="https://docs.pydantic.dev/2.0/migration/#basesettings-has-moved-to-pydantic-settings",
+            excerpt="Pydantic V2 moved BaseSettings to the separate pydantic-settings package. Native V2 code imports BaseSettings from pydantic_settings after installing pydantic-settings. Pydantic V1 code, including its compatibility namespace, has different import requirements.",
+        ))
+    if ("pydantic" in text.lower() or "BaseModel" in text) and re.search(r"\.dict\s*\(", text):
+        evidence.append(Evidence(
+            url="https://docs.pydantic.dev/2.0/migration/#changes-to-pydanticbasemodel",
+            excerpt="Pydantic V2 renames the BaseModel dict() method to model_dump(). The old method remains available with a deprecation warning. Deprecation alone does not prove the old method fails to run. Pydantic V1 supports dict().",
+        ))
+    if ("pandas" in text.lower() or "DataFrame" in text) and re.search(r"\.append\s*\(", text):
+        evidence.append(Evidence(
+            url="https://pandas.pydata.org/pandas-docs/version/2.0.0/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes",
+            excerpt="Pandas 2.0 removed the deprecated Series.append() and DataFrame.append() methods and directs users to concat(). This change applies to pandas objects, while ordinary Python list.append() remains supported. The shape of a Series or DataFrame must be considered when constructing the concat input.",
+        ))
+    return evidence
+
+
+class TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str):
+        self.parts.append(data)
+
+
+def search_one(query: SearchQuery, secret: str) -> list[Evidence]:
+    hosts = sorted(set(query.hosts) & OFFICIAL_HOSTS)
+    if not hosts or not query.query.strip():
+        return []
+    params = urlencode({
+        "Query": query.query.strip(), "Count": 5, "SearchDB": "all",
+        "Filter": "(" + " OR ".join(f'host=="{host}"' for host in hosts) + ")",
+    })
+    request = Request(
+        "https://developer.zhihu.com/api/v1/content/global_search?" + params,
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "X-Request-Timestamp": str(int(time.time())),
+            "Content-Type": "application/json",
+        },
+    )
+    with urlopen(request, timeout=8) as response:
+        payload = json.loads(response.read(2_000_000))
+    if payload.get("Code") != 0:
+        raise ValueError("搜索服务未返回有效结果")
+    data = payload.get("Data", {})
+    if not isinstance(data, dict) or not isinstance(data.get("Items"), list):
+        raise ValueError("搜索服务返回结构无效")
+    evidence = []
+    for item in data["Items"][:5]:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("Url")
+        excerpt = item.get("ContentText")
+        if not isinstance(url, str) or not isinstance(excerpt, str):
+            continue
+        try:
+            parts = urlsplit(url)
+            if parts.scheme != "https" or parts.hostname not in hosts or parts.username:
+                continue
+            parser = TextExtractor()
+            parser.feed(excerpt)
+            text = "".join(parser.parts).strip()[:3000]
+            if text:
+                evidence.append(Evidence(url=url, excerpt=text))
+        except ValueError:
+            continue
+    return evidence
+
+
+def search_evidence(plan: SearchPlan, secret: str) -> tuple[list[Evidence], bool]:
+    queries = [query for query in plan.queries if set(query.hosts) & OFFICIAL_HOSTS]
+    if not queries:
+        return [], False
+    evidence = []
+    failed = False
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        tasks = [executor.submit(search_one, query, secret) for query in queries]
+        for task in tasks:
+            try:
+                evidence.extend(task.result())
+            except (OSError, ValueError, TypeError):
+                failed = True
+    return evidence, failed

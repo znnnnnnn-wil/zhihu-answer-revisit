@@ -1,0 +1,27 @@
+# 勘误查询后端
+
+在项目根目录运行以下命令。需要 Python、FastAPI、Pydantic v2 和 Uvicorn，SQLite 使用 Python 标准库。
+
+```powershell
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+启动会在 `backend/corrections.sqlite3` 初始化数据库并幂等写入一条预置勘误。可用环境变量 `ZHIHU_CORRECTIONS_DB` 指定数据库文件。
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:8000/api/corrections?url=https%3A%2F%2Fwww.zhihu.com%2Fen%2Farticle%2F3307371035'
+```
+
+`GET /api/corrections?url=...` 返回 `corrections` 数组。中英文知乎专栏链接按同一个文章 ID 查询，具体回答按回答 ID 查询。URL 的查询参数和锚点不影响匹配。未录入或无法识别的网址返回空数组。OCR 勘误由人工录入。
+
+读者核验建议后可主动调用 `POST /api/corrections`，传入 `sourceUrl`、`quote`、`summary`、`affectedVersions`、`suggestion`、`evidenceUrl` 和可选的 `verifiedEnvironment`。接口返回 `{ "correction": ... }`，相同内容重复提交会返回同一条记录。共享记录标记为 `reader-confirmed`，表示读者确认。
+
+`POST /api/analyze` 接收 `sourceUrl`、`segments: [{ id, text }]` 或单条 `quote`，以及可选的 `errorReport`、`targetEnvironment` 和 `evidence: [{ url, excerpt }]`。响应包含 `findings: [{ segmentId, quote, summary, affectedVersions, suggestion, evidenceUrl }]`。服务端会核对每条引用在输入片段中存在，并且依据链接属于已提供的来源。已内置 `collections.Iterable` 的 Python 官方迁移依据，其他案例可附上查到的来源。
+
+分析需要 `ZHIHU_LLM_BASE_URL`（兼容 OpenAI 的 API 根地址，通常以 `/v1` 结尾）、`ZHIHU_LLM_API_KEY` 和 `ZHIHU_LLM_MODEL`。配置后，分析会将请求内的公开内容片段、错误报告和依据提交给模型服务。未配置时接口返回 503，勘误查询与分享可独立运行。
+
+设置 `ZHIHU_ACCESS_SECRET` 后，服务端先生成最多两个检索词，通过知乎官方全网搜索接口查找对应官方站点的版本变更，再核对片段。此密钥来自知乎数据开放平台，和模型密钥各自配置。
+
+未配置搜索密钥时，自动检查只使用已整理的 Python `collections.Iterable`、Pydantic `BaseSettings` / `dict()`、pandas `append()` 版本说明及用户可选补充的来源。响应会明确说明覆盖范围，缺少依据时返回空结果。模型生成的原文引用必须出现在输入片段中，来源链接必须来自已取得的依据。
+
+插件对长文章分批调用分析接口，每批最多 24 段、16000 字符，单段最多 6000 字符。每次最多提取 100000 字符，超出时显示尚未检查的字符数。可停止检查并保留已完成的结果。

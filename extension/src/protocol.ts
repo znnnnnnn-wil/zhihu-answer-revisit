@@ -1,0 +1,72 @@
+import type { Correction } from './content';
+
+export interface Segment {
+  id: string;
+  text: string;
+}
+
+export interface PageContent {
+  url: string;
+  title: string;
+  segments: Segment[];
+  selection: string;
+  totalCharacters?: number;
+  omittedCharacters?: number;
+}
+
+export interface Finding {
+  segmentId: string;
+  quote: string;
+  summary: string;
+  affectedVersions: string;
+  suggestion: string;
+  evidenceUrl: string;
+}
+
+export interface AnalysisResult {
+  findings: Finding[];
+  message?: string;
+}
+
+export type SharedCorrection = Correction & {
+  verificationStatus?: 'reader-confirmed' | 'reproduced';
+  verifiedEnvironment?: string;
+};
+
+export interface SelectedCorrection {
+  correction: SharedCorrection;
+  url?: string;
+  timestamp: number;
+}
+
+export interface AnalysisRequest {
+  sourceUrl: string;
+  segments: Segment[];
+  errorReport?: string;
+  targetEnvironment?: string;
+  evidence?: { url: string; excerpt: string }[];
+}
+
+export type ApiRequest =
+  | { type: 'corrections'; url: string }
+  | { type: 'analyze'; input: AnalysisRequest }
+  | { type: 'share'; correction: Omit<SharedCorrection, 'id' | 'verificationStatus'> };
+
+export type PageRequest =
+  | { type: 'page-content' }
+  | { type: 'filter-corrections'; corrections: SharedCorrection[] }
+  | { type: 'show-findings'; url: string; findings: Finding[] }
+  | { type: 'refresh-corrections' };
+
+export function isZhihuContent(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return false;
+  if (url.hostname === 'zhuanlan.zhihu.com') return /^\/p\/\d+\/?$/.test(url.pathname);
+  return url.hostname === 'www.zhihu.com'
+    && /^\/(?:question\/\d+\/answer\/\d+|en\/(?:article|answer)\/\d+)\/?$/.test(url.pathname);
+}

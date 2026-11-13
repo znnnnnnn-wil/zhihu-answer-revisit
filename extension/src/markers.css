@@ -1,0 +1,14 @@
+.zhihu-revisit-marker {
+  margin: 4px 8px;
+  padding: 3px 9px;
+  color: #1759bc;
+  background: #edf4ff;
+  border: 1px solid #bdd4fc;
+  border-radius: 5px;
+  font: 600 12px/1.5 "Microsoft YaHei", sans-serif;
+  cursor: pointer;
+}
+.zhihu-revisit-marker:hover,
+.zhihu-revisit-marker:focus-visible {
+  background: #dceaff;
+}

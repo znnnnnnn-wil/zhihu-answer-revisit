@@ -1,0 +1,340 @@
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { browser } from 'wxt/browser';
+import { isZhihuContent } from '../../src/protocol';
+import type { AnalysisResult, Finding, PageContent, SelectedCorrection, SharedCorrection } from '../../src/protocol';
+
+const page = ref<PageContent | null>(null);
+const activeTabId = ref<number>();
+const shared = ref<SharedCorrection[]>([]);
+const findings = ref<Finding[]>([]);
+const selectedCorrection = ref<SharedCorrection | null>(null);
+const errorReport = ref('');
+const environment = ref('');
+const sourceUrl = ref('');
+const sourceExcerpt = ref('');
+const status = ref('');
+const connection = ref('');
+const busy = ref(false);
+const sharing = ref<number | null>(null);
+const sharedFindings = ref(new Set<number>());
+let refreshNumber = 0;
+let activeAnalysis = 0;
+
+function safeLink(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function showCorrection(correction: SharedCorrection) {
+  selectedCorrection.value = correction;
+}
+
+function stopAnalysis() {
+  activeAnalysis++;
+  busy.value = false;
+  status.value = '已停止检查，保留已完成的结果。';
+}
+
+async function loadSelected(tabId: number, url: string) {
+  const key = 'correction-' + tabId;
+  const result = await browser.storage.session.get(key);
+  const marker = result[key] as SelectedCorrection | undefined;
+  if (marker?.url === url && Date.now() - marker.timestamp < 30_000) {
+    showCorrection(marker.correction);
+    await browser.storage.session.remove(key);
+  }
+}
+
+async function refresh() {
+  const run = ++refreshNumber;
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  if (run !== refreshNumber) return;
+  if (tab?.id === undefined || !tab.url || !isZhihuContent(tab.url)) {
+    page.value = null;
+    activeTabId.value = undefined;
+    shared.value = [];
+    findings.value = [];
+    selectedCorrection.value = null;
+    connection.value = '';
+    activeAnalysis++;
+    busy.value = false;
+    sharing.value = null;
+    return;
+  }
+  const tabId = tab.id;
+  let current: PageContent | null;
+  try {
+    current = await browser.tabs.sendMessage(tabId, { type: 'page-content' });
+  } catch {
+    current = { url: tab.url, title: tab.title || '', segments: [], selection: '' };
+  }
+  if (run !== refreshNumber || !current) return;
+  if (page.value?.url !== current.url || activeTabId.value !== tabId) {
+    activeAnalysis++;
+    busy.value = false;
+    sharing.value = null;
+    findings.value = [];
+    shared.value = [];
+    sharedFindings.value = new Set();
+    selectedCorrection.value = null;
+    errorReport.value = '';
+    environment.value = '';
+    sourceUrl.value = '';
+    sourceExcerpt.value = '';
+    status.value = '';
+  }
+  page.value = current;
+  activeTabId.value = tabId;
+  const result = await browser.runtime.sendMessage({ type: 'corrections', url: current.url });
+  if (run !== refreshNumber) return;
+  try {
+    const matching = await browser.tabs.sendMessage(tabId, {
+      type: 'filter-corrections', corrections: result?.corrections ?? [],
+    });
+    if (run !== refreshNumber) return;
+    shared.value = matching ?? [];
+  } catch {
+    if (run !== refreshNumber) return;
+    shared.value = [];
+  }
+  connection.value = result?.error ?? '';
+  await loadSelected(tabId, current.url);
+}
+
+async function analyze(withError: boolean) {
+  const tabId = activeTabId.value;
+  const current = page.value;
+  if (tabId === undefined || !current || busy.value) return;
+  if (withError && !errorReport.value.trim()) {
+    status.value = '请先填写遇到的报错。';
+    return;
+  }
+  if ((sourceUrl.value.trim() || sourceExcerpt.value.trim())
+    && (!safeLink(sourceUrl.value.trim()) || !sourceExcerpt.value.trim())) {
+    status.value = '补充依据时，请同时填写有效链接和相关原文。';
+    return;
+  }
+  const run = ++activeAnalysis;
+  busy.value = true;
+  findings.value = [];
+  sharedFindings.value = new Set();
+  selectedCorrection.value = null;
+  status.value = withError ? '正在结合原文和报错分析…' : '正在核对当前教程的版本变化…';
+  try {
+    const latest = await browser.tabs.sendMessage(tabId, { type: 'page-content' }) as PageContent | null;
+    if (!latest || latest.url !== current.url || run !== activeAnalysis) return;
+    const quote = latest.selection.replace(/\s+/g, ' ');
+    const matching = quote ? latest.segments.filter(segment => segment.text.replace(/\s+/g, ' ').includes(quote)) : [];
+    const segments = withError && matching.length ? matching : latest.segments;
+    if (!segments.length) {
+      status.value = '暂未读取到正文。请展开回答或刷新页面后再试。';
+      return;
+    }
+    const batches: PageContent['segments'][] = [];
+    let batch: PageContent['segments'] = [];
+    let batchCharacters = 0;
+    for (const segment of segments) {
+      if (batch.length >= 24 || batchCharacters + segment.text.length > 16000) {
+        batches.push(batch);
+        batch = [];
+        batchCharacters = 0;
+      }
+      batch.push(segment);
+      batchCharacters += segment.text.length;
+    }
+    if (batch.length) batches.push(batch);
+    const context = {
+      ...(withError ? { errorReport: errorReport.value.trim() } : {}),
+      ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
+      ...(sourceExcerpt.value.trim() ? { evidence: [{ url: sourceUrl.value.trim(), excerpt: sourceExcerpt.value.trim() }] } : {}),
+    };
+    await browser.tabs.sendMessage(tabId, { type: 'show-findings', url: latest.url, findings: [] });
+    const coverageNotes = new Set<string>();
+    let checked = 0;
+    for (const segmentsBatch of batches) {
+      if (run !== activeAnalysis) return;
+      status.value = `正在检查第 ${checked + 1}–${checked + segmentsBatch.length} 段，共 ${segments.length} 段…`;
+      const result: (AnalysisResult & { error?: string }) = await browser.runtime.sendMessage({
+        type: 'analyze', input: { sourceUrl: latest.url, segments: segmentsBatch, ...context },
+      });
+      if (run !== activeAnalysis) return;
+      if (result.error) {
+        status.value = `已检查 ${checked}/${segments.length} 段。${result.error}`;
+        return;
+      }
+      checked += segmentsBatch.length;
+      const existing = new Set(findings.value.map(item => item.segmentId + ':' + item.quote));
+      findings.value = [...findings.value, ...result.findings.filter(item => !existing.has(item.segmentId + ':' + item.quote))];
+      if (result.message) coverageNotes.add(result.message);
+      await browser.tabs.sendMessage(tabId, { type: 'show-findings', url: latest.url, findings: findings.value });
+    }
+    const omitted = latest.omittedCharacters ? `另有 ${latest.omittedCharacters} 字符超出单次文章上限，尚未检查。` : '';
+    status.value = `已检查 ${checked} 段，找到 ${findings.value.length} 处有依据的版本提示。${omitted} ${[...coverageNotes].join(' ')}`.trim();
+  } catch {
+    if (run === activeAnalysis) status.value = '检查暂时失败，请刷新知乎页面后重试。';
+  } finally {
+    if (run === activeAnalysis) busy.value = false;
+  }
+}
+
+async function share(index: number, finding: Finding) {
+  const current = page.value;
+  const tabId = activeTabId.value;
+  if (!current || tabId === undefined || sharing.value !== null) return;
+  sharing.value = index;
+  try {
+    const result = await browser.runtime.sendMessage({
+      type: 'share',
+      correction: {
+        sourceUrl: current.url, quote: finding.quote, summary: finding.summary,
+        affectedVersions: finding.affectedVersions, suggestion: finding.suggestion,
+        evidenceUrl: finding.evidenceUrl, verifiedEnvironment: environment.value.trim() || undefined,
+      },
+    });
+    if (page.value?.url !== current.url || activeTabId.value !== tabId) return;
+    if (result.error) { status.value = result.error; return; }
+    sharedFindings.value = new Set([...sharedFindings.value, index]);
+    status.value = '已共享这条勘误。';
+    await browser.tabs.sendMessage(tabId, { type: 'refresh-corrections' });
+    await refresh();
+  } catch {
+    if (page.value?.url === current.url && activeTabId.value === tabId) {
+      status.value = '共享请求未完成，请检查后端连接。';
+    }
+  } finally {
+    if (page.value?.url === current.url && activeTabId.value === tabId) sharing.value = null;
+  }
+}
+
+function onTabUpdated(tabId: number, change: { url?: string; status?: string }) {
+  if ((tabId === activeTabId.value || activeTabId.value === undefined) && (change.url || change.status === 'complete')) void refresh();
+}
+
+const onTabActivated = () => { void refresh(); };
+
+const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
+  if (area !== 'session' || activeTabId.value === undefined || !page.value) return;
+  const key = 'correction-' + activeTabId.value;
+  const marker = changes[key]?.newValue as SelectedCorrection | undefined;
+  if (marker?.correction && marker.url === page.value.url) {
+    showCorrection(marker.correction);
+    void browser.storage.session.remove(key);
+  }
+};
+
+watch(selectedCorrection, correction => {
+  if (correction) window.scrollTo({ top: 0, behavior: 'smooth' });
+});
+
+onMounted(() => {
+  browser.tabs.onUpdated.addListener(onTabUpdated);
+  browser.tabs.onActivated.addListener(onTabActivated);
+  browser.storage.onChanged.addListener(onStorageChanged);
+  void refresh();
+});
+
+onUnmounted(() => {
+  browser.tabs.onUpdated.removeListener(onTabUpdated);
+  browser.tabs.onActivated.removeListener(onTabActivated);
+  browser.storage.onChanged.removeListener(onStorageChanged);
+});
+</script>
+
+<template>
+  <header>
+    <span class="brand" aria-hidden="true">回</span>
+    <h1>旧答案回访</h1>
+  </header>
+  <main>
+    <template v-if="page">
+      <p class="page-title">{{ page.title }}</p>
+      <button class="primary check" type="button" :disabled="busy || sharing !== null" @click="analyze(false)">检查这篇教程</button>
+      <button v-if="busy" class="check" type="button" @click="stopAnalysis">停止检查</button>
+      <p v-if="connection" class="notice">{{ connection }}</p>
+      <p v-if="status" class="notice" role="status">{{ status }}</p>
+
+      <article v-if="selectedCorrection" class="card selected">
+        <div class="row"><strong>{{ selectedCorrection.summary }}</strong><button type="button" class="link" @click="selectedCorrection = null">关闭</button></div>
+        <blockquote>{{ selectedCorrection.quote }}</blockquote>
+        <p class="versions">{{ selectedCorrection.affectedVersions }}</p>
+        <pre>{{ selectedCorrection.suggestion }}</pre>
+        <p v-if="selectedCorrection.verificationStatus" class="verification">{{ selectedCorrection.verificationStatus === 'reproduced' ? '已复现' : '读者确认有效' }}<template v-if="selectedCorrection.verifiedEnvironment"> · {{ selectedCorrection.verifiedEnvironment }}</template></p>
+        <a v-if="safeLink(selectedCorrection.evidenceUrl)" :href="safeLink(selectedCorrection.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看依据 ↗</a>
+      </article>
+
+      <details>
+        <summary>我遇到了报错</summary>
+        <label>报错信息<textarea v-model="errorReport" maxlength="2000" rows="3" placeholder="选中原文出错的那一步，再粘贴报错"></textarea></label>
+        <button type="button" :disabled="busy || sharing !== null" @click="analyze(true)">诊断这一步</button>
+      </details>
+      <details>
+        <summary>补充环境和版本依据（选填）</summary>
+        <label>运行环境<input v-model="environment" maxlength="500" placeholder="例如 Python 3.10.11"></label>
+        <label>官方依据链接<input v-model="sourceUrl" maxlength="500" placeholder="https://…"></label>
+        <label>相关文档原文<textarea v-model="sourceExcerpt" maxlength="3000" rows="3"></textarea></label>
+      </details>
+
+      <section v-if="findings.length">
+        <h2>本次检查</h2>
+        <article v-for="(item, index) in findings" :key="item.segmentId + ':' + index" class="card">
+          <strong>{{ item.summary }}</strong>
+          <blockquote>{{ item.quote }}</blockquote>
+          <p class="versions">{{ item.affectedVersions }}</p>
+          <pre>{{ item.suggestion }}</pre>
+          <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看依据 ↗</a>
+          <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
+        </article>
+      </section>
+      <section v-if="shared.length">
+        <h2>已有勘误</h2>
+        <button v-for="item in shared" :key="item.id" type="button" class="card item" @click="showCorrection(item)">
+          <strong>{{ item.summary }}</strong>
+          <span>{{ item.affectedVersions }}</span>
+        </button>
+      </section>
+    </template>
+    <p v-else class="notice">打开一篇知乎专栏文章或具体回答，再检查教程。</p>
+  </main>
+</template>
+
+<style>
+:root { font: 14px/1.55 Inter, "Microsoft YaHei", sans-serif; color: #17253b; background: #f4f7fb; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+header { display: flex; align-items: center; gap: 12px; background: #fff; padding: 19px 20px; border-bottom: 1px solid #e0e7f1; }
+.brand { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: #2464e9; color: white; font-size: 21px; font-weight: 700; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 18px; }
+h2 { font-size: 14px; margin: 19px 0 9px; }
+main { padding: 16px 18px 24px; }
+.page-title { margin-bottom: 13px; font-weight: 600; overflow-wrap: anywhere; }
+button, input, textarea { font: inherit; }
+button { padding: 7px 11px; border: 1px solid #dce5f1; border-radius: 7px; color: #234f91; background: white; cursor: pointer; }
+button:hover { background: #e9f2ff; }
+button:disabled { opacity: .6; cursor: default; }
+button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid #2464e9; outline-offset: 2px; }
+.primary { background: #2464e9; border-color: #2464e9; color: white; font-weight: 600; }
+.primary:hover { background: #1954cf; }
+.check { width: 100%; margin-bottom: 11px; }
+.notice { background: #e8effa; color: #445672; padding: 10px 12px; border-radius: 7px; margin-bottom: 11px; }
+details, .card { background: #fff; border: 1px solid #e0e7f1; border-radius: 9px; padding: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
+details summary { cursor: pointer; font-weight: 500; }
+label { display: block; margin: 10px 0; color: #465971; }
+input, textarea { display: block; width: 100%; padding: 7px; margin-top: 4px; border: 1px solid #dce5f1; border-radius: 5px; color: #17253b; }
+textarea { resize: vertical; }
+blockquote { margin: 8px 0; padding: 6px 8px; border-left: 2px solid #8babed; background: #f1f6fe; color: #445672; white-space: pre-wrap; }
+.versions, .verification { color: #4d6080; font-size: 12px; margin: 7px 0; }
+pre { white-space: pre-wrap; font: inherit; margin: 8px 0; }
+a { color: #1c57ca; font-size: 12px; }
+.row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.link { padding: 0; border: 0; white-space: nowrap; }
+.selected { border-color: #9fbaf0; }
+.share { display: block; margin-top: 10px; }
+.item { display: grid; gap: 5px; width: 100%; text-align: left; }
+.item span { color: #4d6080; font-size: 12px; }
+</style>
