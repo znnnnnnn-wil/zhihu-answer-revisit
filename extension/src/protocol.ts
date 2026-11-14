@@ -56,6 +56,7 @@ export type ApiRequest =
 export type PageRequest =
   | { type: 'page-content' }
   | { type: 'filter-corrections'; corrections: SharedCorrection[] }
+  | { type: 'locate-correction'; url: string; serviceUrl: string; correction: SharedCorrection }
   | { type: 'show-findings'; url: string; serviceUrl: string; findings: Finding[] }
   | { type: 'refresh-corrections' };
 

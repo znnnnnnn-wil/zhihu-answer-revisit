@@ -10,18 +10,22 @@ const activeTabId = ref<number>();
 const shared = ref<SharedCorrection[]>([]);
 const findings = ref<Finding[]>([]);
 const selectedCorrection = ref<SharedCorrection | null>(null);
+const locationError = ref('');
 const errorReport = ref('');
 const environment = ref('');
 const sourceUrl = ref('');
 const sourceExcerpt = ref('');
 const status = ref('');
 const connection = ref('');
+const pageNeedsReload = ref(false);
+const reloadingPage = ref(false);
 const busy = ref(false);
 const sharing = ref<number | null>(null);
 const sharedFindings = ref(new Set<number>());
 const serviceUrl = ref(DEFAULT_BACKEND_URL);
 let refreshNumber = 0;
 let activeAnalysis = 0;
+let locationRequest = 0;
 
 function safeLink(value: string) {
   try {
@@ -33,13 +37,44 @@ function safeLink(value: string) {
 }
 
 function showCorrection(correction: SharedCorrection) {
+  locationRequest++;
+  locationError.value = '';
   selectedCorrection.value = correction;
+}
+
+async function selectSharedCorrection(correction: SharedCorrection) {
+  showCorrection(correction);
+  const run = locationRequest;
+  const tabId = activeTabId.value;
+  const url = page.value?.url;
+  const backend = serviceUrl.value;
+  if (tabId === undefined || !url) return;
+  const result = await browser.tabs.sendMessage(tabId, {
+    type: 'locate-correction', url, serviceUrl: backend, correction,
+  }).catch(() => null);
+  if (!result?.located && run === locationRequest && activeTabId.value === tabId
+    && page.value?.url === url && serviceUrl.value === backend && selectedCorrection.value?.id === correction.id) {
+    locationError.value = '暂时无法定位原文。请展开正文或刷新后重试。';
+  }
 }
 
 function stopAnalysis() {
   activeAnalysis++;
   busy.value = false;
   status.value = '已停止检查，保留已完成的结果。';
+}
+
+async function reloadPage() {
+  const tabId = activeTabId.value;
+  if (tabId === undefined || reloadingPage.value) return;
+  reloadingPage.value = true;
+  try {
+    await browser.tabs.reload(tabId);
+  } catch {
+    if (activeTabId.value === tabId) status.value = '请切回知乎文章，按 Ctrl+R 刷新。';
+  } finally {
+    reloadingPage.value = false;
+  }
 }
 
 async function loadSelected(tabId: number, url: string, run: number) {
@@ -67,19 +102,16 @@ async function refresh() {
     findings.value = [];
     selectedCorrection.value = null;
     connection.value = '';
+    pageNeedsReload.value = false;
     activeAnalysis++;
     busy.value = false;
     sharing.value = null;
     return;
   }
   const tabId = tab.id;
-  let current: PageContent | null;
-  try {
-    current = await browser.tabs.sendMessage(tabId, { type: 'page-content' });
-  } catch {
-    current = { url: tab.url, title: tab.title || '', segments: [], selection: '' };
-  }
-  if (run !== refreshNumber || !current) return;
+  const extracted = await browser.tabs.sendMessage(tabId, { type: 'page-content' }).catch(() => null) as PageContent | null;
+  if (run !== refreshNumber) return;
+  const current = extracted ?? { url: tab.url, title: tab.title || '', segments: [], selection: '' };
   if (page.value?.url !== current.url || activeTabId.value !== tabId) {
     activeAnalysis++;
     busy.value = false;
@@ -96,6 +128,12 @@ async function refresh() {
   }
   page.value = current;
   activeTabId.value = tabId;
+  pageNeedsReload.value = !extracted;
+  if (!extracted) {
+    shared.value = [];
+    connection.value = '';
+    return;
+  }
   const result = await browser.runtime.sendMessage({ type: 'corrections', url: current.url });
   if (run !== refreshNumber) return;
   try {
@@ -133,8 +171,15 @@ async function analyze(withError: boolean) {
   selectedCorrection.value = null;
   status.value = withError ? '正在结合原文和报错分析…' : '正在核对当前教程的版本变化…';
   try {
-    const latest = await browser.tabs.sendMessage(tabId, { type: 'page-content' }) as PageContent | null;
-    if (!latest || latest.url !== current.url || run !== activeAnalysis) return;
+    const latest = await browser.tabs.sendMessage(tabId, { type: 'page-content' }).catch(() => null) as PageContent | null;
+    if (run !== activeAnalysis) return;
+    if (!latest) {
+      pageNeedsReload.value = true;
+      status.value = '';
+      return;
+    }
+    if (latest.url !== current.url) return;
+    pageNeedsReload.value = false;
     const quote = latest.selection.replace(/\s+/g, ' ');
     const matching = quote ? latest.segments.filter(segment => segment.text.replace(/\s+/g, ' ').includes(quote)) : [];
     const segments = withError && matching.length ? matching : latest.segments;
@@ -184,7 +229,7 @@ async function analyze(withError: boolean) {
     const omitted = latest.omittedCharacters ? `另有 ${latest.omittedCharacters} 字符超出单次文章上限，尚未检查。` : '';
     status.value = `已检查 ${checked} 段，找到 ${findings.value.length} 处有依据的版本提示。${omitted} ${[...coverageNotes].join(' ')}`.trim();
   } catch {
-    if (run === activeAnalysis) status.value = '检查暂时失败，请刷新知乎页面后重试。';
+    if (run === activeAnalysis) status.value = '检查未完成，请重试。';
   } finally {
     if (run === activeAnalysis) busy.value = false;
   }
@@ -280,11 +325,16 @@ onUnmounted(() => {
       <p class="page-title">{{ page.title }}</p>
       <button class="primary check" type="button" :disabled="busy || sharing !== null" @click="analyze(false)">检查这篇教程</button>
       <button v-if="busy" class="check" type="button" @click="stopAnalysis">停止检查</button>
+      <div v-if="pageNeedsReload" class="notice" role="status">
+        <p>插件暂时无法读取这篇知乎文章。刷新文章后可继续检查。</p>
+        <button class="reload" type="button" :disabled="reloadingPage" @click="reloadPage">刷新文章</button>
+      </div>
       <p v-if="connection" class="notice">{{ connection }}</p>
       <p v-if="status" class="notice" role="status">{{ status }}</p>
 
       <article v-if="selectedCorrection" class="card selected">
         <div class="row"><strong>{{ selectedCorrection.summary }}</strong><button type="button" class="link" @click="selectedCorrection = null">关闭</button></div>
+        <p v-if="locationError" class="notice" role="status">{{ locationError }}</p>
         <blockquote>{{ selectedCorrection.quote }}</blockquote>
         <p class="versions">{{ selectedCorrection.affectedVersions }}</p>
         <pre>{{ selectedCorrection.suggestion }}</pre>
@@ -317,7 +367,7 @@ onUnmounted(() => {
       </section>
       <section v-if="shared.length">
         <h2>已有勘误</h2>
-        <button v-for="item in shared" :key="item.id" type="button" class="card item" @click="showCorrection(item)">
+        <button v-for="item in shared" :key="item.id" type="button" class="card item" @click="selectSharedCorrection(item)">
           <strong>{{ item.summary }}</strong>
           <span>{{ item.affectedVersions }}</span>
         </button>
@@ -347,6 +397,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .primary:hover { background: #1954cf; }
 .check { width: 100%; margin-bottom: 11px; }
 .notice { background: #e8effa; color: #445672; padding: 10px 12px; border-radius: 7px; margin-bottom: 11px; }
+.reload { margin-top: 8px; }
 details, .card { background: #fff; border: 1px solid #e0e7f1; border-radius: 9px; padding: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
 details summary { cursor: pointer; font-weight: 500; }
 label { display: block; margin: 10px 0; color: #465971; }
