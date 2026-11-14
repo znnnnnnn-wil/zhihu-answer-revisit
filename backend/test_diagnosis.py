@@ -33,11 +33,25 @@ class DiagnosisTests(unittest.TestCase):
         })
 
     def test_rejects_invalid_input_before_contacting_model(self):
-        for changes in ({"quote": " "}, {"errorReport": "\n"}, {"sourceUrl": "https://example.com/p/123"}, {"segments": []}):
+        for changes in ({"quote": " "}, {"errorReport": "\n"}, {"sourceUrl": "https://example.com/p/123"},
+                        {"segments": []}, {"referenceUrl": "file:///private"}, {"referenceExcerpt": "x" * 3001}):
             with self.subTest(changes=changes):
                 response = self.client.post("/api/diagnose", json={**self.payload, **changes})
                 self.assertEqual(response.status_code, 422, response.text)
         self.complete.assert_not_called()
+
+    def test_reference_fields_are_optional_and_reach_model_independently(self):
+        self.complete.return_value = {"cause": "原因", "fix": "改法", "needsMoreInfo": False}
+        for optional in ({}, {"referenceUrl": "https://docs.python.org/3/"},
+                         {"referenceExcerpt": "if ready:\n    run()"},
+                         {"targetEnvironment": "Python 3.11", "referenceUrl": "https://docs.python.org/3/",
+                          "referenceExcerpt": "相关说明"}):
+            with self.subTest(optional=optional):
+                response = self.client.post("/api/diagnose", json={**self.payload, **optional})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(self.complete.call_args.args[-1], {
+                    "quote": self.payload["quote"], "errorReport": self.payload["errorReport"], **optional,
+                })
 
     def test_returns_information_request_and_reports_provider_errors(self):
         self.complete.return_value = {"cause": "暂时无法定位。", "fix": "请提供完整错误堆栈。", "needsMoreInfo": True}

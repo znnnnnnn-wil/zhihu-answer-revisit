@@ -46,6 +46,9 @@ function resetDiagnosis() {
   diagnosis.value = null;
   diagnosisStatus.value = '';
   diagnosing.value = false;
+  environment.value = '';
+  sourceUrl.value = '';
+  sourceExcerpt.value = '';
 }
 
 async function useSelectedText() {
@@ -73,12 +76,17 @@ async function useSelectedText() {
 }
 
 async function diagnose() {
-  const sourceUrl = page.value?.url;
+  const articleUrl = page.value?.url;
   const quote = diagnosisQuote.value;
-  if (!sourceUrl || !quote || diagnosing.value) return;
+  if (!articleUrl || !quote || diagnosing.value) return;
   const error = errorReport.value.trim();
   if (!error) {
     diagnosisStatus.value = '请先粘贴遇到的报错。';
+    return;
+  }
+  const referenceUrl = sourceUrl.value.trim();
+  if (referenceUrl && !safeLink(referenceUrl)) {
+    diagnosisStatus.value = '参考文档链接需要以 http:// 或 https:// 开头，也可以留空。';
     return;
   }
   const run = ++diagnosisRun;
@@ -87,7 +95,10 @@ async function diagnose() {
   diagnosisStatus.value = '正在分析报错…';
   try {
     const result = await browser.runtime.sendMessage({ type: 'diagnose', serviceUrl: serviceUrl.value, input: {
-      sourceUrl, quote, errorReport: error, targetEnvironment: environment.value.trim() || undefined,
+      sourceUrl: articleUrl, quote, errorReport: error,
+      ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
+      ...(referenceUrl ? { referenceUrl } : {}),
+      ...(sourceExcerpt.value.trim() ? { referenceExcerpt: sourceExcerpt.value.trim() } : {}),
     } }) as (DiagnosisResult & { error?: string }) | undefined;
     if (run !== diagnosisRun) return;
     if (result?.error || !result?.cause || !result.fix) {
@@ -250,9 +261,6 @@ async function refresh() {
     shared.value = [];
     selectedCorrection.value = null;
     resetDiagnosis();
-    environment.value = '';
-    sourceUrl.value = '';
-    sourceExcerpt.value = '';
     status.value = '';
     checkStatus.value = '';
   }
@@ -288,11 +296,6 @@ async function analyze() {
   const tabId = activeTabId.value;
   const current = page.value;
   if (tabId === undefined || !current || busy.value) return;
-  if ((sourceUrl.value.trim() || sourceExcerpt.value.trim())
-    && (!safeLink(sourceUrl.value.trim()) || !sourceExcerpt.value.trim())) {
-    status.value = '补充依据时，请同时填写有效链接和相关原文。';
-    return;
-  }
   const run = ++activeAnalysis;
   const backend = serviceUrl.value;
   busy.value = true;
@@ -300,10 +303,7 @@ async function analyze() {
   selectedCorrection.value = null;
   status.value = '';
   const result = await browser.tabs.sendMessage(tabId, {
-    type: 'start-check', url: current.url, serviceUrl: backend, context: {
-      ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
-      ...(sourceExcerpt.value.trim() ? { evidence: [{ url: sourceUrl.value.trim(), excerpt: sourceExcerpt.value.trim() }] } : {}),
-    },
+    type: 'start-check', url: current.url, serviceUrl: backend, context: {},
   }).catch(() => null);
   if (run !== activeAnalysis) return;
   if (!result?.started) {
@@ -329,7 +329,7 @@ async function share(index: number, finding: Finding) {
       correction: {
         sourceUrl: current.url, quote: finding.quote, summary: finding.summary,
         affectedVersions: finding.affectedVersions, suggestion: finding.suggestion,
-        evidenceUrl: finding.evidenceUrl, verifiedEnvironment: environment.value.trim() || undefined,
+        evidenceUrl: finding.evidenceUrl,
       },
     });
     if (!stillCurrent()) return;
@@ -468,6 +468,12 @@ onUnmounted(() => {
           <p class="field-label quote-label">选中的原文</p>
           <blockquote aria-label="选中的原文">{{ diagnosisQuote }}</blockquote>
           <label>报错信息<textarea v-model="errorReport" :disabled="diagnosing" maxlength="2000" rows="3" placeholder="粘贴运行时看到的报错"></textarea></label>
+          <details class="diagnosis-options">
+            <summary>补充运行环境或参考资料（选填）</summary>
+            <label>运行环境<input v-model="environment" :disabled="diagnosing" maxlength="500" placeholder="例如 Python 3.10.11"></label>
+            <label>参考文档链接<input v-model="sourceUrl" :disabled="diagnosing" maxlength="500" placeholder="https://…"></label>
+            <label>文档中的相关内容<textarea v-model="sourceExcerpt" :disabled="diagnosing" maxlength="3000" rows="3"></textarea></label>
+          </details>
           <button type="button" :disabled="diagnosing" @click="diagnose">{{ diagnosing ? '正在诊断…' : '诊断这一步' }}</button>
         </template>
         <p v-if="diagnosisStatus" class="diagnosis-hint" role="status">{{ diagnosisStatus }}</p>
@@ -478,12 +484,6 @@ onUnmounted(() => {
           <strong>{{ diagnosis.needsMoreInfo ? '下一步排查' : '修复方法' }}</strong>
           <pre>{{ diagnosis.fix }}</pre>
         </div>
-      </details>
-      <details>
-        <summary>补充运行环境或参考资料（选填）</summary>
-        <label>运行环境<input v-model="environment" maxlength="500" placeholder="例如 Python 3.10.11"></label>
-        <label>参考文档链接<input v-model="sourceUrl" maxlength="500" placeholder="https://…"></label>
-        <label>文档中的相关内容<textarea v-model="sourceExcerpt" maxlength="3000" rows="3"></textarea></label>
       </details>
 
       <section v-if="visibleFindings.length">
@@ -541,6 +541,7 @@ details, .card { background: #fff; border: 1px solid #e0e7f1; border-radius: 9px
 details summary { cursor: pointer; font-weight: 500; }
 .diagnosis-hint { margin: 8px 0; color: #445672; }
 .diagnosis-result { margin-top: 12px; padding: 10px 12px; border-radius: 7px; background: #f1f6fe; }
+.diagnosis-options { padding: 8px 0; border: 0; border-radius: 0; }
 label { display: block; margin: 10px 0; color: #465971; }
 input, textarea { display: block; width: 100%; padding: 7px; margin-top: 4px; border: 1px solid #dce5f1; border-radius: 5px; color: #17253b; }
 textarea { resize: vertical; }
