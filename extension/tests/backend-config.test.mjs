@@ -144,6 +144,42 @@ test('切换时挂起的原文勘误选择不能重新出现', async () => {
   assert.equal(state.selectedCorrection.value, null);
 });
 
+test('旧知乎标签无法读取时可刷新该标签，恢复后加载已有勘误', async () => {
+  const h = harness();
+  h.browser.tabs.query = async () => [{ id: 1, url, title: '知乎标签页' }];
+  let contentConnected = false;
+  const reloaded = [];
+  h.browser.tabs.reload = async tabId => {
+    reloaded.push(tabId);
+    contentConnected = true;
+  };
+  h.browser.tabs.sendMessage = async (_id, message) => {
+    if (!contentConnected) throw new Error('Receiving end does not exist.');
+    if (message.type === 'page-content') return {
+      url, title: '教程正文', segments: [{ id: 'one', text: 'old text' }], selection: '',
+    };
+    if (message.type === 'filter-corrections') return message.corrections;
+  };
+  h.browser.runtime.sendMessage = async message => {
+    h.calls.push(message);
+    return { corrections: [correction] };
+  };
+  const state = await view('entrypoints/sidepanel/App.vue', h);
+  assert.equal(state.pageNeedsReload.value, true);
+  assert.equal(state.page.value.title, '知乎标签页');
+  await state.analyze(false);
+  assert.equal(state.busy.value, false);
+  assert.equal(state.status.value, '');
+  assert.equal(h.calls.length, 0);
+
+  await state.reloadPage();
+  assert.deepEqual(reloaded, [1]);
+  await state.refresh();
+  assert.equal(state.pageNeedsReload.value, false);
+  assert.equal(state.page.value.title, '教程正文');
+  assert.deepEqual(state.shared.value, [correction]);
+});
+
 test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置同步', async () => {
   const h = harness();
   const renders = [];
