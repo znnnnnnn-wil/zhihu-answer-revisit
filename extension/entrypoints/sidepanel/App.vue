@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { browser } from 'wxt/browser';
 import { isZhihuContent } from '../../src/protocol';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../../src/backend-config';
+import { correctionKey, groupCorrections } from '../../src/corrections';
 import type { AnalysisResult, Finding, PageContent, SelectedCorrection, SharedCorrection } from '../../src/protocol';
 
 const page = ref<PageContent | null>(null);
@@ -21,11 +22,20 @@ const pageNeedsReload = ref(false);
 const reloadingPage = ref(false);
 const busy = ref(false);
 const sharing = ref<number | null>(null);
-const sharedFindings = ref(new Set<number>());
+const sharedGroups = computed(() => groupCorrections(shared.value));
+const sharedFindings = computed(() => new Set(findings.value.flatMap((item, index) => ownedIds(item).length ? [index] : [])));
+const visibleFindings = computed(() => findings.value.map((item, index) => ({ item, index }))
+  .filter(({ index }) => !sharedFindings.value.has(index)));
 const serviceUrl = ref(DEFAULT_BACKEND_URL);
 let refreshNumber = 0;
 let activeAnalysis = 0;
 let locationRequest = 0;
+
+function ownedIds(finding: Finding): string[] {
+  if (!page.value) return [];
+  const key = correctionKey({ sourceUrl: page.value.url, quote: finding.quote });
+  return sharedGroups.value.find(group => correctionKey(group.correction) === key)?.withdrawIds ?? [];
+}
 
 function safeLink(value: string) {
   try {
@@ -118,7 +128,6 @@ async function refresh() {
     sharing.value = null;
     findings.value = [];
     shared.value = [];
-    sharedFindings.value = new Set();
     selectedCorrection.value = null;
     errorReport.value = '';
     environment.value = '';
@@ -167,7 +176,6 @@ async function analyze(withError: boolean) {
   const backend = serviceUrl.value;
   busy.value = true;
   findings.value = [];
-  sharedFindings.value = new Set();
   selectedCorrection.value = null;
   status.value = withError ? '正在结合原文和报错分析…' : '正在核对当前教程的版本变化…';
   try {
@@ -253,7 +261,7 @@ async function share(index: number, finding: Finding) {
     });
     if (!stillCurrent()) return;
     if (result.error) { status.value = result.error; return; }
-    sharedFindings.value = new Set([...sharedFindings.value, index]);
+    shared.value = [...shared.value.filter(item => item.id !== result.correction.id), result.correction];
     status.value = '已共享这条勘误。';
     await browser.tabs.sendMessage(tabId, { type: 'refresh-corrections' });
     await refresh();
@@ -263,6 +271,35 @@ async function share(index: number, finding: Finding) {
     }
   } finally {
     if (stillCurrent()) sharing.value = null;
+  }
+}
+
+async function withdraw(ids: string[]) {
+  const current = page.value;
+  const tabId = activeTabId.value;
+  const backend = serviceUrl.value;
+  const run = activeAnalysis;
+  if (!current || tabId === undefined || busy.value || sharing.value !== null) return;
+  const stillCurrent = () => run === activeAnalysis && page.value?.url === current.url
+    && activeTabId.value === tabId && serviceUrl.value === backend;
+  sharing.value = -1;
+  try {
+    for (const id of ids) {
+      const result = await browser.runtime.sendMessage({ type: 'withdraw', serviceUrl: backend, id });
+      if (result.error) throw new Error(result.error);
+    }
+    if (stillCurrent()) {
+      selectedCorrection.value = null;
+      status.value = '已撤回我的分享。';
+    }
+  } catch (error) {
+    if (stillCurrent()) status.value = error instanceof Error ? error.message : '撤回未完成，请重试。';
+  } finally {
+    if (stillCurrent()) {
+      await browser.tabs.sendMessage(tabId, { type: 'refresh-corrections' }).catch(() => {});
+      await refresh().catch(() => { status.value = '请刷新文章确认最新共享状态。'; });
+      if (stillCurrent()) sharing.value = null;
+    }
   }
 }
 
@@ -281,7 +318,6 @@ const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>
     sharing.value = null;
     findings.value = [];
     shared.value = [];
-    sharedFindings.value = new Set();
     selectedCorrection.value = null;
     status.value = '服务地址已切换，请重新检查教程。';
     void refresh();
@@ -354,9 +390,9 @@ onUnmounted(() => {
         <label>相关文档原文<textarea v-model="sourceExcerpt" maxlength="3000" rows="3"></textarea></label>
       </details>
 
-      <section v-if="findings.length">
+      <section v-if="visibleFindings.length">
         <h2>本次检查</h2>
-        <article v-for="(item, index) in findings" :key="item.segmentId + ':' + index" class="card">
+        <article v-for="{ item, index } in visibleFindings" :key="item.segmentId + ':' + index" class="card">
           <strong>{{ item.summary }}</strong>
           <blockquote>{{ item.quote }}</blockquote>
           <p class="versions">{{ item.affectedVersions }}</p>
@@ -367,10 +403,13 @@ onUnmounted(() => {
       </section>
       <section v-if="shared.length">
         <h2>已有勘误</h2>
-        <button v-for="item in shared" :key="item.id" type="button" class="card item" @click="selectSharedCorrection(item)">
-          <strong>{{ item.summary }}</strong>
-          <span>{{ item.affectedVersions }}</span>
-        </button>
+        <article v-for="group in sharedGroups" :key="correctionKey(group.correction)" class="card">
+          <button type="button" class="item link" @click="selectSharedCorrection(group.correction)">
+            <strong>{{ group.correction.summary }}</strong>
+            <span>{{ group.correction.affectedVersions }}</span>
+          </button>
+          <button v-if="group.withdrawIds.length" type="button" class="share" :disabled="busy || sharing !== null" @click="withdraw(group.withdrawIds)">撤回我的分享</button>
+        </article>
       </section>
     </template>
     <p v-else class="notice">打开一篇知乎专栏文章或具体回答，再检查教程。</p>
@@ -412,6 +451,6 @@ a { color: #1c57ca; font-size: 12px; }
 .settings { margin-left: auto; font-size: 12px; }
 .selected { border-color: #9fbaf0; }
 .share { display: block; margin-top: 10px; }
-.item { display: grid; gap: 5px; width: 100%; text-align: left; }
+.item { display: grid; gap: 5px; width: 100%; text-align: left; white-space: normal; }
 .item span { color: #4d6080; font-size: 12px; }
 </style>

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
+import { webcrypto } from 'node:crypto';
 import ts from 'typescript';
 import { compileScript, parse } from 'vue/compiler-sfc';
 
@@ -11,12 +12,13 @@ function load(file, imports = {}, globals = {}) {
   if (file.endsWith('.vue')) source = compileScript(parse(source).descriptor, { id: 'regression' }).content;
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const exports = {};
-  runInNewContext(code, { exports, URL, URLSearchParams, AbortSignal, console,
+  runInNewContext(code, { exports, URL, URLSearchParams, AbortSignal, console, crypto: webcrypto, TextEncoder,
     require: name => { if (!(name in imports)) throw new Error('Unexpected import: ' + name); return imports[name]; }, ...globals });
   return exports;
 }
 const config = load('src/backend-config.ts');
 const protocol = load('src/protocol.ts');
+const corrections = load('src/corrections.ts');
 const A = 'https://a.example/revisit';
 const B = 'https://b.example';
 const url = 'https://zhuanlan.zhihu.com/p/123';
@@ -51,10 +53,10 @@ function harness() {
 }
 async function view(file, h) {
   const mounts = [];
-  const vue = { defineComponent: value => value, ref: value => ({ value }), watch() {},
+  const vue = { defineComponent: value => value, ref: value => ({ value }), computed: getter => ({ get value() { return getter(); } }), watch() {},
     onMounted: cb => mounts.push(cb), onUnmounted() {} };
   const component = load(file, { vue, 'wxt/browser': { browser: h.browser },
-    '../../src/backend-config': config, '../../src/protocol': protocol });
+    '../../src/backend-config': config, '../../src/protocol': protocol, '../../src/corrections': corrections });
   const state = component.default.setup({}, { expose() {} });
   for (const cb of mounts) await cb();
   await flush();
@@ -185,7 +187,7 @@ test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置�
   const renders = [];
   const located = [];
   const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
-    '../src/protocol': protocol, '../src/markers.css': {}, '../src/content': {
+    '../src/protocol': protocol, '../src/corrections': corrections, '../src/markers.css': {}, '../src/content': {
       findCorrectionTarget: () => true, readContentBlocks: () => [], renderCorrections: rows => renders.push(rows),
       locateCorrection: item => { located.push(item); return true; },
     } }, { defineContentScript: value => value, location: { href: url }, document: { body: {} },
@@ -209,4 +211,77 @@ test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置�
   assert.equal(send({ type: 'locate-correction', serviceUrl: B, url: url + '/other', correction }).located, false);
   assert.equal(send({ type: 'locate-correction', serviceUrl: B, url, correction }).located, true);
   assert.deepEqual(located, [correction]);
+});
+
+test('同原句合并卡片保留本人撤回 ID，已复现优先且不同回答独立', () => {
+  const mine = { ...correction, id: 'mine', canWithdraw: true, affectedVersions: 'Python >= 3.10' };
+  const seed = { ...correction, id: 'seed', verificationStatus: 'reproduced' };
+  const duplicate = { ...mine, id: 'mine-2', quote: ' old\n text ' };
+  const otherArticle = { ...seed, id: 'other', sourceUrl: 'https://zhuanlan.zhihu.com/p/456' };
+  const groups = corrections.groupCorrections([mine, seed, duplicate, otherArticle]);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].correction.id, 'seed');
+  assert.equal(groups[0].withdrawIds.join(','), 'mine,mine-2');
+  assert.equal(corrections.correctionKey(seed), corrections.correctionKey({ ...seed, sourceUrl: 'https://www.zhihu.com/en/article/123' }));
+});
+
+test('并发初始化共享凭据，按服务派生且不向模型发送', async () => {
+  const h = harness();
+  const fetched = [];
+  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config }, {
+    defineBackground: cb => cb(), fetch: async (address, options) => {
+      fetched.push({ address, options });
+      return { ok: true, json: async () => ({ corrections: [] }) };
+    },
+  });
+  const request = message => new Promise(resolve => h.browser.message(message, {}, resolve));
+  await Promise.all([request({ type: 'corrections', url }), request({ type: 'corrections', url })]);
+  const owner = fetched[0].options.headers['X-Revisit-Owner'];
+  assert.equal(owner, fetched[1].options.headers['X-Revisit-Owner']);
+  assert.notEqual(owner, h.store.shareOwnerSecret);
+  h.change(B);
+  await request({ type: 'withdraw', serviceUrl: B, id: 'mine' });
+  assert.notEqual(owner, fetched[2].options.headers['X-Revisit-Owner']);
+  assert.equal(fetched[2].options.method, 'DELETE');
+  assert.equal(fetched[2].options.redirect, 'error');
+  await request({ type: 'analyze', serviceUrl: B, input: {} });
+  assert.equal(fetched[3].options.headers['X-Revisit-Owner'], undefined);
+});
+
+test('共享后只显示已有勘误，部分撤回失败时保留剩余本人记录', async () => {
+  const h = harness();
+  const seed = { ...correction, id: 'seed', verificationStatus: 'reproduced' };
+  const mine = { ...correction, id: 'mine', canWithdraw: true };
+  let rows = [seed];
+  h.browser.tabs.sendMessage = async (_tab, message) => message.type === 'page-content'
+    ? { url, title: '教程', segments: [{ id: 'one', text: 'old text' }], selection: '' }
+    : message.corrections;
+  h.browser.runtime.sendMessage = async message => {
+    if (message.type === 'share') { rows.push(mine); return { correction: mine }; }
+    if (message.type === 'withdraw') {
+      if (message.id === 'mine-2') return { error: '稍后重试' };
+      rows = rows.filter(item => item.id !== message.id);
+      return { withdrawn: true };
+    }
+    return { corrections: [...rows] };
+  };
+  const state = await view('entrypoints/sidepanel/App.vue', h);
+  state.findings.value = [finding];
+  await state.share(0, finding);
+  assert.equal(state.visibleFindings.value.length, 0);
+  assert.equal(state.sharedGroups.value.length, 1);
+  rows.push({ ...mine, id: 'mine-2' });
+  await state.refresh();
+  await state.withdraw(['mine', 'mine-2']);
+  assert.equal(state.status.value, '稍后重试');
+  assert.equal(state.sharedGroups.value[0].withdrawIds.join(','), 'mine-2');
+  assert.equal(state.sharedGroups.value[0].correction.id, 'seed');
+  h.browser.runtime.sendMessage = async message => {
+    if (message.type === 'withdraw') rows = rows.filter(item => item.id !== message.id);
+    return { corrections: [...rows] };
+  };
+  await state.withdraw(['mine-2']);
+  assert.equal(state.sharedGroups.value[0].withdrawIds.length, 0);
+  assert.equal(state.visibleFindings.value.length, 1);
+  assert.equal(state.sharing.value, null);
 });

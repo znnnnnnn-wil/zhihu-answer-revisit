@@ -16,6 +16,8 @@ Invoke-RestMethod 'http://127.0.0.1:8000/api/corrections?url=https%3A%2F%2Fwww.z
 
 读者核验建议后可主动调用 `POST /api/corrections`，传入 `sourceUrl`、`quote`、`summary`、`affectedVersions`、`suggestion`、`evidenceUrl` 和可选的 `verifiedEnvironment`。接口返回 `{ "correction": ... }`，相同内容重复提交会返回同一条记录。共享记录标记为 `reader-confirmed`，表示读者确认。
 
+插件为每个服务派生浏览器私有的 `X-Revisit-Owner` 凭据。查询和分享响应中的 `canWithdraw` 表示当前浏览器能否撤回该记录；`DELETE /api/corrections/{id}` 核对该凭据后撤回本人的读者分享，重复撤回返回成功。旧版无凭据记录需由维护者核对处理。侧栏和原文按同一内容、同一原句合并展示，优先显示已复现记录，同时保留本人的撤回入口。
+
 `POST /api/analyze` 接收 `sourceUrl`、`segments: [{ id, text }]` 或单条 `quote`，以及可选的 `errorReport`、`targetEnvironment` 和 `evidence: [{ url, excerpt }]`。响应包含 `findings: [{ segmentId, quote, summary, affectedVersions, suggestion, evidenceUrl }]`。服务端会核对每条引用在输入片段中存在，并且依据链接属于已提供的来源。已内置 `collections.Iterable` 的 Python 官方迁移依据，其他案例可附上查到的来源。
 
 分析需要 `ZHIHU_LLM_BASE_URL`（兼容 OpenAI 的 API 根地址，通常以 `/v1` 结尾）、`ZHIHU_LLM_API_KEY` 和 `ZHIHU_LLM_MODEL`。配置后，分析会将请求内的公开内容片段、错误报告和依据提交给模型服务。未配置时接口返回 503，勘误查询与分享可独立运行。

@@ -8,7 +8,7 @@ import sqlite3
 from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field, HttpUrl
 
 from .analysis import router as analysis_router
@@ -24,6 +24,7 @@ class Correction(BaseModel):
     evidenceUrl: str
     verificationStatus: Literal["reader-confirmed", "reproduced"] | None = None
     verifiedEnvironment: str | None = None
+    canWithdraw: bool = False
 
 
 class CorrectionsResponse(BaseModel):
@@ -117,6 +118,8 @@ def initialize_database(path: Path) -> None:
             database.execute("ALTER TABLE corrections ADD COLUMN verificationStatus TEXT")
         if "verifiedEnvironment" not in columns:
             database.execute("ALTER TABLE corrections ADD COLUMN verifiedEnvironment TEXT")
+        if "owner_hash" not in columns:
+            database.execute("ALTER TABLE corrections ADD COLUMN owner_hash TEXT")
         seed_key = content_key(SEED.sourceUrl)
         assert seed_key is not None
         insert_correction(database, seed_key, SEED)
@@ -144,6 +147,11 @@ def insert_correction(database: sqlite3.Connection, key: str, correction: Correc
     )
 
 
+def owned_correction(row: sqlite3.Row, owner_hash: str | None) -> Correction:
+    return Correction(**row, canWithdraw=bool(owner_hash and row["owner_hash"] == owner_hash
+                                              and row["verificationStatus"] == "reader-confirmed"))
+
+
 def create_app(database_path: Path) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -154,7 +162,10 @@ def create_app(database_path: Path) -> FastAPI:
     app.include_router(analysis_router)
 
     @app.get("/api/corrections", response_model_exclude_none=True)
-    def list_corrections(url: str = Query(min_length=1, max_length=4096)) -> CorrectionsResponse:
+    def list_corrections(response: Response, url: str = Query(min_length=1, max_length=4096),
+                         owner: str | None = Header(default=None, alias="X-Revisit-Owner", min_length=32, max_length=128)) -> CorrectionsResponse:
+        response.headers["Cache-Control"] = "private, no-store"
+        owner_hash = sha256(owner.encode()).hexdigest() if owner else None
         key = content_key(url)
         if key is None:
             return CorrectionsResponse(corrections=[])
@@ -162,14 +173,16 @@ def create_app(database_path: Path) -> FastAPI:
         with closing(sqlite3.connect(database_path)) as database:
             database.row_factory = sqlite3.Row
             rows = database.execute(
-                f"SELECT {CORRECTION_COLUMNS} FROM corrections WHERE content_key = ? ORDER BY id",
+                f"SELECT {CORRECTION_COLUMNS}, owner_hash FROM corrections WHERE content_key = ? ORDER BY id",
                 (key,),
             ).fetchall()
 
-        return CorrectionsResponse(corrections=[Correction(**row) for row in rows])
+        return CorrectionsResponse(corrections=[owned_correction(row, owner_hash) for row in rows])
 
     @app.post("/api/corrections", response_model_exclude_none=True)
-    def share_correction(submission: CorrectionSubmission) -> CorrectionResponse:
+    def share_correction(submission: CorrectionSubmission,
+                         owner: str | None = Header(default=None, alias="X-Revisit-Owner", min_length=32, max_length=128)) -> CorrectionResponse:
+        owner_hash = sha256(owner.encode()).hexdigest() if owner else None
         key = content_key(submission.sourceUrl)
         if key is None:
             raise HTTPException(status_code=422, detail="请提供知乎专栏文章或具体回答的链接。")
@@ -182,7 +195,7 @@ def create_app(database_path: Path) -> FastAPI:
 
         if details["verifiedEnvironment"] is not None:
             details["verifiedEnvironment"] = details["verifiedEnvironment"].strip() or None
-        identity = json.dumps([key, details], sort_keys=True, ensure_ascii=False)
+        identity = json.dumps([key, details, owner_hash] if owner_hash else [key, details], sort_keys=True, ensure_ascii=False)
         source = urlsplit(submission.sourceUrl.strip())
         correction = Correction(
             id=f"reader-{sha256(identity.encode('utf-8')).hexdigest()}",
@@ -193,11 +206,27 @@ def create_app(database_path: Path) -> FastAPI:
         with closing(sqlite3.connect(database_path)) as database, database:
             database.row_factory = sqlite3.Row
             insert_correction(database, key, correction)
+            if owner_hash:
+                database.execute("UPDATE corrections SET owner_hash = ? WHERE id = ? AND owner_hash IS NULL",
+                                 (owner_hash, correction.id))
             row = database.execute(
-                f"SELECT {CORRECTION_COLUMNS} FROM corrections WHERE id = ?", (correction.id,)
+                f"SELECT {CORRECTION_COLUMNS}, owner_hash FROM corrections WHERE id = ?", (correction.id,)
             ).fetchone()
 
-        return CorrectionResponse(correction=Correction(**row))
+        return CorrectionResponse(correction=owned_correction(row, owner_hash))
+
+    @app.delete("/api/corrections/{correction_id}")
+    def withdraw_correction(correction_id: str,
+                            owner: str | None = Header(default=None, alias="X-Revisit-Owner", min_length=32, max_length=128)):
+        if not owner:
+            raise HTTPException(status_code=403, detail="请在分享这条勘误的浏览器中撤回。")
+        owner_hash = sha256(owner.encode()).hexdigest()
+        with closing(sqlite3.connect(database_path)) as database, database:
+            database.execute("DELETE FROM corrections WHERE id = ? AND owner_hash = ? AND verificationStatus = ?",
+                             (correction_id, owner_hash, "reader-confirmed"))
+            if database.execute("SELECT 1 FROM corrections WHERE id = ?", (correction_id,)).fetchone():
+                raise HTTPException(status_code=403, detail="只能撤回当前浏览器分享的勘误。")
+        return {"withdrawn": True}
 
     return app
 
