@@ -185,8 +185,54 @@ test('全文检查结果继续显示，报错诊断使用已捕获的选区并�
   assert.equal(request.input.quote, 'old text');
   assert.equal(request.input.errorReport, '版本报错');
   assert.equal(request.input.segments, undefined);
+  assert.equal(request.input.targetEnvironment, undefined);
+  assert.equal(request.input.referenceUrl, undefined);
+  assert.equal(request.input.referenceExcerpt, undefined);
   assert.equal(panel.diagnosis.value.fix, '使用新 API');
   assert.equal(panel.findings.value[0].quote, finding.quote);
+});
+
+test('报错补充信息各自选填，参考资料会随诊断提交', async () => {
+  const h = harness();
+  h.browser.runtime.sendMessage = async message => {
+    h.calls.push(message);
+    return { cause: '原因', fix: '改法', needsMoreInfo: false, corrections: [] };
+  };
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  panel.diagnosisQuote.value = 'old text';
+  panel.errorReport.value = '报错';
+  panel.environment.value = '  Python 3.11  ';
+  panel.sourceUrl.value = ' https://docs.python.org/3/ ';
+  await panel.diagnose();
+  let input = h.calls.filter(call => call.type === 'diagnose').at(-1).input;
+  assert.equal(input.targetEnvironment, 'Python 3.11');
+  assert.equal(input.referenceUrl, 'https://docs.python.org/3/');
+  assert.equal(input.referenceExcerpt, undefined);
+
+  panel.sourceUrl.value = '';
+  panel.sourceExcerpt.value = '  if ready:\n    run()  ';
+  await panel.diagnose();
+  input = h.calls.filter(call => call.type === 'diagnose').at(-1).input;
+  assert.equal(input.referenceUrl, undefined);
+  assert.equal(input.referenceExcerpt, 'if ready:\n    run()');
+
+  panel.sourceUrl.value = 'bad link';
+  let checkRequest;
+  const send = h.browser.tabs.sendMessage;
+  h.browser.tabs.sendMessage = (tabId, message) => {
+    if (message.type === 'start-check') {
+      checkRequest = message;
+      return Promise.resolve({ started: true });
+    }
+    return send(tabId, message);
+  };
+  await panel.analyze();
+  assert.equal(panel.status.value, '');
+  assert.equal(Object.keys(checkRequest.context).length, 0);
+  const count = h.calls.filter(call => call.type === 'diagnose').length;
+  await panel.diagnose();
+  assert.equal(h.calls.filter(call => call.type === 'diagnose').length, count);
+  assert.match(panel.diagnosisStatus.value, /参考文档链接/);
 });
 
 test('侧栏概括检查结果并提示未覆盖的正文', async () => {

@@ -54,6 +54,8 @@ export interface DiagnosisInput {
   quote: string;
   errorReport: string;
   targetEnvironment?: string;
+  referenceUrl?: string;
+  referenceExcerpt?: string;
 }
 
 export interface DiagnosisResult {
