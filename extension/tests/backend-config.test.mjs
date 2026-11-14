@@ -1,107 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { setImmediate } from 'node:timers/promises';
-import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import { webcrypto } from 'node:crypto';
-import ts from 'typescript';
-import { compileScript, parse } from 'vue/compiler-sfc';
+import { A, B, config, correction, finding, url, defer, flush, load, harness, view, contentHarness } from './helpers/runtime.mjs';
 
-function load(file, imports = {}, globals = {}) {
-  let source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
-  if (file.endsWith('.vue')) source = compileScript(parse(source).descriptor, { id: 'regression' }).content;
-  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  const exports = {};
-  runInNewContext(code, { exports, URL, URLSearchParams, AbortSignal, console, crypto: webcrypto, TextEncoder,
-    require: name => { if (!(name in imports)) throw new Error('Unexpected import: ' + name); return imports[name]; }, ...globals });
-  return exports;
-}
-const config = load('src/backend-config.ts');
-const zhihuUrl = load('src/zhihu-url.ts');
-const protocol = load('src/protocol.ts', { './zhihu-url': zhihuUrl });
-const corrections = load('src/corrections.ts', { './zhihu-url': zhihuUrl });
-const A = 'https://a.example/revisit';
-const B = 'https://b.example';
-const url = 'https://zhuanlan.zhihu.com/p/123';
-const finding = { segmentId: 'one', quote: 'old text', summary: 'changed', affectedVersions: '2+', suggestion: 'new text', evidenceUrl: 'https://docs.example' };
-const correction = { ...finding, id: 'one', sourceUrl: url };
-const defer = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
-async function flush() { for (let i = 0; i < 4; i++) await setImmediate(); }
-
-function contentHarness(h, blocks = ['intro', 'old text']) {
-  const location = { href: url };
-  const timers = new Map();
-  const renders = [];
-  const located = [];
-  const events = new Map();
-  let selection = '';
-  let nextTimer = 0;
-  const globals = {
-    setTimeout: cb => { timers.set(++nextTimer, cb); return nextTimer; },
-    clearTimeout: id => timers.delete(id),
-  };
-  const messaging = load('src/messaging.ts', { 'wxt/browser': { browser: h.browser } });
-  const runner = load('src/check-runner.ts', { './messaging': messaging }, globals);
-  const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
-    '../src/check-runner': runner, '../src/messaging': messaging, '../src/protocol': protocol, '../src/corrections': corrections, '../src/markers.css': {},
-    '../src/content': { readContentBlocks: () => blocks, readDiagnosisSelection: () => selection, renderCorrections: rows => renders.push(rows),
-      findCorrectionTarget: () => true, locateCorrection: item => { located.push(item); return true; } },
-  }, { ...globals, defineContentScript: value => value, location, document: {
-    body: {}, querySelector: () => null, title: '教程', getSelection: () => ({ isCollapsed: !selection }),
-  },
-    window: { setTimeout: globals.setTimeout, getSelection: () => 'old text' },
-    MutationObserver: class { observe() {} disconnect() {} } });
-  script.default.main({ addEventListener(_target, event, cb) { events.set(event, cb); }, onInvalidated() {} });
-  const listener = h.browser.message;
-  return {
-    renders, located,
-    navigate(href) { location.href = href; events.get('wxt:locationchange')(); },
-    select(quote) { selection = quote; events.get('selectionchange')(); },
-    send(message) { let response; listener(message, {}, value => { response = value; }); return response; },
-    async tick() {
-      const scheduled = [...timers.values()];
-      timers.clear();
-      for (const cb of scheduled) cb();
-      await flush();
-    },
-  };
-}
-
-function harness() {
-  const listeners = new Set();
-  const store = { backendUrl: A };
-  const calls = [];
-  const browser = {
-    storage: {
-      local: { get: async () => ({ ...store }), set: async value => { Object.assign(store, value); } },
-      session: { get: async () => ({}), remove: async () => {} },
-      onChanged: { addListener: cb => listeners.add(cb), removeListener: cb => listeners.delete(cb) },
-    },
-    permissions: { request: async () => true, contains: async () => true },
-    runtime: { onMessage: { addListener: cb => { browser.message = cb; }, removeListener: () => {} },
-      sendMessage: async message => { calls.push(message); return { corrections: [], findings: [] }; } },
-    tabs: { query: async () => [{ id: 1, url }],
-      sendMessage: async (_id, message) => message.type === 'page-content'
-        ? { url, title: 'Tutorial', segments: [{ id: 'one', text: 'old text' }], selection: '' } : [],
-      onUpdated: { addListener() {}, removeListener() {} }, onActivated: { addListener() {}, removeListener() {} } },
-    sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
-  };
-  return { browser, store, calls, change: backendUrl => {
-    store.backendUrl = backendUrl;
-    for (const cb of listeners) cb({ backendUrl: { newValue: backendUrl } }, 'local');
-  } };
-}
-async function view(file, h) {
-  const mounts = [];
-  const vue = { defineComponent: value => value, ref: value => ({ value }), computed: getter => ({ get value() { return getter(); } }), watch() {},
-    onMounted: cb => mounts.push(cb), onUnmounted() {} };
-  const component = load(file, { vue, 'wxt/browser': { browser: h.browser },
-    '../../src/backend-config': config, '../../src/protocol': protocol, '../../src/corrections': corrections });
-  const state = component.default.setup({}, { expose() {} });
-  for (const cb of mounts) await cb();
-  await flush();
-  return state;
-}
+const { correctionKey, groupCorrections } = load('src/corrections.ts');
 
 test('地址校验保留路径前缀，拒绝非 HTTPS 云端、凭据和参数', () => {
   assert.equal(config.normalizeBackendUrl(' https://api.example/revisit/// '), 'https://api.example/revisit');
@@ -115,7 +16,7 @@ test('地址校验保留路径前缀，拒绝非 HTTPS 云端、凭据和参数'
 test('后台使用保存的服务与固定路由，拒绝过期分享和缺少站点权限的请求', async () => {
   const h = harness();
   const fetched = [];
-  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config, '../src/protocol': protocol }, {
+  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser } }, {
     defineBackground: cb => cb(), fetch: async (address, options) => { fetched.push({ address, options }); return { ok: true, json: async () => ({ corrections: [] }) }; },
   });
   const request = message => new Promise(resolve => h.browser.message(message, {}, resolve));
@@ -428,17 +329,17 @@ test('同原句合并卡片保留本人撤回 ID，已复现优先且不同回�
   const seed = { ...correction, id: 'seed', verificationStatus: 'reproduced' };
   const duplicate = { ...mine, id: 'mine-2', quote: ' old\n text ' };
   const otherArticle = { ...seed, id: 'other', sourceUrl: 'https://zhuanlan.zhihu.com/p/456' };
-  const groups = corrections.groupCorrections([mine, seed, duplicate, otherArticle]);
+  const groups = groupCorrections([mine, seed, duplicate, otherArticle]);
   assert.equal(groups.length, 2);
   assert.equal(groups[0].correction.id, 'seed');
   assert.equal(groups[0].withdrawIds.join(','), 'mine,mine-2');
-  assert.equal(corrections.correctionKey(seed), corrections.correctionKey({ ...seed, sourceUrl: 'https://www.zhihu.com/en/article/123' }));
+  assert.equal(correctionKey(seed), correctionKey({ ...seed, sourceUrl: 'https://www.zhihu.com/en/article/123' }));
 });
 
 test('并发初始化共享凭据，按服务派生且不向模型发送', async () => {
   const h = harness();
   const fetched = [];
-  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config, '../src/protocol': protocol }, {
+  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser } }, {
     defineBackground: cb => cb(), fetch: async (address, options) => {
       fetched.push({ address, options });
       return { ok: true, json: async () => ({ corrections: [] }) };
