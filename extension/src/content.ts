@@ -137,6 +137,26 @@ function contentBlocks(root: Document, source: Source): HTMLElement[] {
   return Array.from(candidates);
 }
 
+export function readDiagnosisSelection(root: Document = document): string {
+  const source = parseSource(root.URL);
+  const selection = root.getSelection();
+  if (!source || !selection || selection.isCollapsed || selection.rangeCount !== 1) return '';
+
+  const quote = selection.toString();
+  if (!quote.trim() || quote.length > 6000) return '';
+  const range = selection.getRangeAt(0);
+  function selectionBlock(node: Node) {
+    const element = node.nodeType === 1 ? node as Element : node.parentElement;
+    return element && !element.closest(excludedSelector) ? element.closest(blockSelector) : null;
+  }
+
+  const block = selectionBlock(range.startContainer);
+  if (!block || block !== selectionBlock(range.endContainer)
+    || !contentBlocks(root, source).some(candidate => candidate === block)) return '';
+  const boundaries = block.querySelectorAll(`${excludedSelector}, ${blockSelector}`);
+  return Array.from(boundaries).some(node => range.intersectsNode(node)) ? '' : quote;
+}
+
 export function readContentBlocks(root: Document = document): string[] {
   const source = parseSource(root.URL);
   if (!source) return [];
