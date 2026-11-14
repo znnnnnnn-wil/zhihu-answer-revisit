@@ -28,10 +28,10 @@ class CheckTests(unittest.TestCase):
         with checks._lock:
             checks._jobs.clear()
             checks._pending.clear()
-        stack.enter_context(patch.dict(checks.os.environ, {
+        stack.enter_context(patch.dict(checks.llm.os.environ, {
             "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture", "ZHIHU_LLM_MODEL": "fixture"}))
-        self.classify = stack.enter_context(patch.object(checks, "complete_json", return_value={"isTutorial": True}))
-        self.analyze = stack.enter_context(patch.object(checks, "analyze", return_value=AnalysisResponse(message="覆盖说明")))
+        self.classify = stack.enter_context(patch.object(checks.llm, "complete_json", return_value={"isTutorial": True}))
+        self.analyze = stack.enter_context(patch.object(checks, "analyze_segments", return_value=AnalysisResponse(message="覆盖说明")))
         stack.enter_context(patch.object(checks._executor, "submit", side_effect=lambda fn, *args: fn(*args)))
         app = FastAPI()
         app.include_router(checks.router)

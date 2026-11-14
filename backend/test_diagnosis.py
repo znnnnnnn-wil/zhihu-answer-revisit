@@ -6,7 +6,7 @@ from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend import analysis
+from backend import api, llm
 
 
 class DiagnosisTests(unittest.TestCase):
@@ -14,14 +14,14 @@ class DiagnosisTests(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         app = FastAPI()
-        app.include_router(analysis.router)
+        app.include_router(api.router)
         self.client = stack.enter_context(TestClient(app))
         self.payload = {"sourceUrl": "https://zhuanlan.zhihu.com/p/123",
                         "quote": "if ready:\n    run()", "errorReport": "NameError: name 'ready' is not defined"}
-        stack.enter_context(patch.dict(analysis.os.environ, {
+        stack.enter_context(patch.dict(llm.os.environ, {
             "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture", "ZHIHU_LLM_MODEL": "fixture",
         }))
-        self.complete = stack.enter_context(patch.object(analysis, "complete_json"))
+        self.complete = stack.enter_context(patch.object(llm, "complete_json"))
 
     def test_only_selected_quote_and_error_are_used_without_version_evidence(self):
         self.complete.return_value = {"cause": "变量尚未定义。", "fix": "在条件判断前初始化 ready。", "needsMoreInfo": False}
