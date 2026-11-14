@@ -49,17 +49,35 @@ export interface AnalysisRequest {
   evidence?: { url: string; excerpt: string }[];
 }
 
+export interface CheckInput extends AnalysisRequest {
+  title: string;
+  automatic: boolean;
+  omittedCharacters?: number;
+}
+
+export interface CheckState extends AnalysisResult {
+  id: string;
+  phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';
+  message: string;
+  checked: number;
+  total: number;
+}
+
 export type ApiRequest =
   | { type: 'corrections'; url: string }
   | { type: 'analyze'; serviceUrl: string; input: AnalysisRequest }
   | { type: 'withdraw'; serviceUrl: string; id: string }
+  | { type: 'check-create'; serviceUrl: string; input: CheckInput }
+  | { type: 'check-read' | 'check-stop'; serviceUrl: string; id: string }
   | { type: 'share'; serviceUrl: string; correction: Omit<SharedCorrection, 'id' | 'verificationStatus'> };
 
 export type PageRequest =
   | { type: 'page-content' }
+  | { type: 'check-state' }
+  | { type: 'stop-check'; url: string; serviceUrl: string; run: number }
+  | { type: 'start-check'; url: string; serviceUrl: string; context: Pick<AnalysisRequest, 'errorReport' | 'targetEnvironment' | 'evidence'> }
   | { type: 'filter-corrections'; corrections: SharedCorrection[] }
   | { type: 'locate-correction'; url: string; serviceUrl: string; correction: SharedCorrection }
-  | { type: 'show-findings'; url: string; serviceUrl: string; findings: Finding[] }
   | { type: 'refresh-corrections' };
 
 export function isZhihuContent(value: string): boolean {

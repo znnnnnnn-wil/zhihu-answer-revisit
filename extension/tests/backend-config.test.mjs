@@ -27,6 +27,40 @@ const correction = { ...finding, id: 'one', sourceUrl: url };
 const defer = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 async function flush() { for (let i = 0; i < 4; i++) await setImmediate(); }
 
+function contentHarness(h, blocks = ['intro', 'old text']) {
+  const location = { href: url };
+  const timers = new Map();
+  const renders = [];
+  const located = [];
+  let navigate;
+  let nextTimer = 0;
+  const globals = {
+    setTimeout: cb => { timers.set(++nextTimer, cb); return nextTimer; },
+    clearTimeout: id => timers.delete(id),
+  };
+  const runner = load('src/check-runner.ts', { 'wxt/browser': { browser: h.browser } }, globals);
+  const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
+    '../src/check-runner': runner, '../src/protocol': protocol, '../src/corrections': corrections, '../src/markers.css': {},
+    '../src/content': { readContentBlocks: () => blocks, renderCorrections: rows => renders.push(rows),
+      findCorrectionTarget: () => true, locateCorrection: item => { located.push(item); return true; } },
+  }, { ...globals, defineContentScript: value => value, location, document: { body: {}, querySelector: () => null, title: '教程' },
+    window: { setTimeout: globals.setTimeout, getSelection: () => 'old text' },
+    MutationObserver: class { observe() {} disconnect() {} } });
+  script.default.main({ addEventListener(_target, _event, cb) { navigate = cb; }, onInvalidated() {} });
+  const listener = h.browser.message;
+  return {
+    renders, located,
+    navigate(href) { location.href = href; navigate(); },
+    send(message) { let response; listener(message, {}, value => { response = value; }); return response; },
+    async tick() {
+      const scheduled = [...timers.values()];
+      timers.clear();
+      for (const cb of scheduled) cb();
+      await flush();
+    },
+  };
+}
+
 function harness() {
   const listeners = new Set();
   const store = { backendUrl: A };
@@ -109,18 +143,94 @@ test('拒绝授权不保存；允许后规范化地址并保存；支持恢复�
   assert.equal(h.store.backendUrl, config.DEFAULT_BACKEND_URL);
 });
 
+test('正文加载后自动检查；侧栏手动检查走同一正文流程并优先检查选中报错', async () => {
+  const h = harness();
+  h.browser.runtime.sendMessage = async message => {
+    h.calls.push(message);
+    if (message.type === 'check-create') return { id: 'check', phase: 'completed', findings: [finding], message: '已完成' };
+    return { corrections: [] };
+  };
+  const page = contentHarness(h);
+  await flush();
+  await page.tick();
+
+  const creates = () => h.calls.filter(call => call.type === 'check-create');
+  assert.equal(creates().length, 1);
+  assert.equal(creates()[0].input.automatic, true);
+  assert.equal(creates()[0].input.segments.map(segment => segment.text).join(','), 'intro,old text');
+  assert.equal(page.renders.at(-1)[0].quote, finding.quote);
+
+  h.browser.tabs.sendMessage = async (_tabId, message) => page.send(message);
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  assert.equal(panel.findings.value[0].quote, finding.quote);
+  panel.errorReport.value = '版本报错';
+  await panel.analyze(true);
+  assert.equal(creates().length, 2);
+  assert.equal(creates()[1].input.automatic, false);
+  assert.equal(creates()[1].input.errorReport, '版本报错');
+  assert.equal(creates()[1].input.segments.map(segment => segment.text).join(','), 'old text');
+});
+
+test('切换文章和停止检查都会丢弃旧检查的晚到结果', async () => {
+  const h = harness();
+  const oldRead = defer();
+  const newRead = defer();
+  const nextUrl = url.replace('123', '456');
+  h.browser.runtime.sendMessage = async message => {
+    h.calls.push(message);
+    if (message.type === 'check-create') return { id: message.input.sourceUrl, phase: 'checking', findings: [] };
+    if (message.type === 'check-read') return message.id === url ? oldRead.promise : newRead.promise;
+    return { corrections: [] };
+  };
+  const page = contentHarness(h);
+  await flush();
+  await page.tick();
+  await page.tick();
+  assert.ok(h.calls.some(call => call.type === 'check-read' && call.id === url));
+
+  page.navigate(nextUrl);
+  oldRead.resolve({ id: url, phase: 'completed', findings: [finding] });
+  await flush();
+  assert.equal(page.send({ type: 'check-state' }).state, undefined);
+  assert.equal(page.renders.at(-1).length, 0);
+
+  await page.tick();
+  await page.tick();
+  assert.ok(h.calls.some(call => call.type === 'check-read' && call.id === nextUrl));
+  const { run } = page.send({ type: 'check-state' });
+  assert.equal(page.send({ type: 'stop-check', url: nextUrl, serviceUrl: A, run }).stopped, true);
+  newRead.resolve({ id: nextUrl, phase: 'completed', findings: [finding] });
+  await flush();
+  assert.ok(h.calls.some(call => call.type === 'check-stop' && call.id === nextUrl));
+  assert.equal(page.send({ type: 'check-state' }).state.phase, 'stopped');
+  assert.equal(page.renders.at(-1).length, 0);
+});
+
+test('关闭自动检查后仍可手动发起检查', async () => {
+  const h = harness();
+  h.store[config.AUTO_CHECK_KEY] = false;
+  const page = contentHarness(h);
+  await flush();
+  await page.tick();
+  assert.equal(h.calls.some(call => call.type === 'check-create'), false);
+  assert.equal(page.send({ type: 'start-check', url, serviceUrl: A, context: {} }).started, true);
+  await flush();
+  assert.equal(h.calls.find(call => call.type === 'check-create').input.automatic, false);
+});
+
 test('切换服务后丢弃晚到的分析、分享和原文标记消息', async () => {
   const h = harness();
   const pending = defer();
-  h.browser.runtime.sendMessage = message => { h.calls.push(message); return message.type === 'analyze' ? pending.promise : Promise.resolve({ corrections: [] }); };
   const state = await view('entrypoints/sidepanel/App.vue', h);
-  const analyzing = state.analyze(false);
-  await flush();
-  assert.equal(h.calls.find(message => message.type === 'analyze').serviceUrl, A);
+  const originalSend = h.browser.tabs.sendMessage;
+  h.browser.tabs.sendMessage = (tabId, message) => message.type === 'check-state'
+    ? pending.promise : originalSend(tabId, message);
+  const reading = state.readCheck();
   h.change(B);
+  h.browser.tabs.sendMessage = originalSend;
   await flush();
-  pending.resolve({ findings: [finding] });
-  await analyzing;
+  pending.resolve({ url, serviceUrl: A, state: { phase: 'completed', findings: [finding], message: 'old' } });
+  await reading;
   assert.equal(state.findings.value.length, 0);
   assert.equal(state.serviceUrl.value, B);
   const sharing = defer();
@@ -184,30 +294,22 @@ test('旧知乎标签无法读取时可刷新该标签，恢复后加载已有�
 
 test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置同步', async () => {
   const h = harness();
-  const renders = [];
-  const located = [];
-  const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
-    '../src/protocol': protocol, '../src/corrections': corrections, '../src/markers.css': {}, '../src/content': {
-      findCorrectionTarget: () => true, readContentBlocks: () => [], renderCorrections: rows => renders.push(rows),
-      locateCorrection: item => { located.push(item); return true; },
-    } }, { defineContentScript: value => value, location: { href: url }, document: { body: {} },
-    window: { setTimeout, getSelection: () => null }, clearTimeout,
-    MutationObserver: class { observe() {} disconnect() {} } });
-  script.default.main({ addEventListener() {}, onInvalidated() {} });
+  h.browser.runtime.sendMessage = async message => message.type === 'check-create'
+    ? { id: 'check', phase: 'completed', findings: [finding] } : { corrections: [] };
+  const { send, renders, located, tick } = contentHarness(h);
   await flush();
-  const send = message => { let response; h.browser.message(message, {}, value => { response = value; }); return response; };
-  send({ type: 'show-findings', serviceUrl: A, url, findings: [finding] });
+  await tick();
   assert.equal(renders.at(-1).length, 1);
   const stored = defer();
   h.browser.storage.local.get = () => stored.promise;
   h.change(B);
   assert.equal(renders.at(-1).length, 0);
-  assert.equal(send({ type: 'show-findings', serviceUrl: A, url, findings: [finding] }).applied, false);
+  assert.equal(send({ type: 'start-check', serviceUrl: A, url, context: {} }).started, false);
   assert.equal(send({ type: 'locate-correction', serviceUrl: A, url, correction }).located, false);
   send({ type: 'refresh-corrections' });
   stored.resolve({ backendUrl: B });
   await flush();
-  assert.equal(send({ type: 'show-findings', serviceUrl: B, url, findings: [finding] }).applied, true);
+  assert.equal(send({ type: 'start-check', serviceUrl: B, url, context: {} }).started, true);
   assert.equal(send({ type: 'locate-correction', serviceUrl: B, url: url + '/other', correction }).located, false);
   assert.equal(send({ type: 'locate-correction', serviceUrl: B, url, correction }).located, true);
   assert.deepEqual(located, [correction]);

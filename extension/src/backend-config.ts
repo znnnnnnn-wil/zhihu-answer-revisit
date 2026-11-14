@@ -1,4 +1,5 @@
 export const BACKEND_URL_KEY = 'backendUrl';
+export const AUTO_CHECK_KEY = 'automaticTutorialChecks';
 export const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8000';
 
 export function normalizeBackendUrl(value: unknown): string {

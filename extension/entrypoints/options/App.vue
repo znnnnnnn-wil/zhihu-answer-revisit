@@ -1,21 +1,34 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
-import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, backendPermission, normalizeBackendUrl } from '../../src/backend-config';
+import { AUTO_CHECK_KEY, BACKEND_URL_KEY, DEFAULT_BACKEND_URL, backendPermission, normalizeBackendUrl } from '../../src/backend-config';
 
 const address = ref(DEFAULT_BACKEND_URL);
 const status = ref('');
 const busy = ref(false);
 const ready = ref(false);
+const autoCheck = ref(true);
 
 onMounted(async () => {
   try {
-    const stored = await browser.storage.local.get(BACKEND_URL_KEY);
+    const stored = await browser.storage.local.get([BACKEND_URL_KEY, AUTO_CHECK_KEY]);
     address.value = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
+    autoCheck.value = stored[AUTO_CHECK_KEY] !== false;
   } catch (error) {
     status.value = error instanceof Error ? error.message : '读取设置失败，请重新保存。';
   } finally { ready.value = true; }
 });
+
+async function saveAutoCheck(event: Event) {
+  const input = event.target as HTMLInputElement;
+  try {
+    await browser.storage.local.set({ [AUTO_CHECK_KEY]: input.checked });
+    autoCheck.value = input.checked;
+  } catch {
+    input.checked = autoCheck.value;
+    status.value = '保存自动检查设置失败，请重试。';
+  }
+}
 
 async function save() {
   if (busy.value || !ready.value) return;
@@ -50,6 +63,8 @@ async function save() {
       </div>
       <p v-if="status" class="status" role="status">{{ status }}</p>
     </form>
+    <label class="auto-check"><input type="checkbox" :checked="autoCheck" :disabled="!ready" @change="saveAutoCheck"> 自动检查知乎教程</label>
+    <p class="hint">开启后，打开文章时会向勘误服务发送正文片段，用于判断是否为教程。关闭后仍可手动检查。</p>
   </main>
 </template>
 
@@ -63,6 +78,8 @@ h1 { margin: 18px 0 8px; font-size: 24px; }
 p { color: #53627a; }
 form { margin-top: 28px; }
 label { display: block; font-weight: 600; }
+.auto-check { margin-top: 24px; }
+.auto-check input { width: auto; }
 input { width: 100%; margin-top: 8px; padding: 12px; border: 1px solid #bdcbe0; border-radius: 8px; font: inherit; }
 .hint { font-size: 13px; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
