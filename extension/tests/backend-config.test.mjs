@@ -32,7 +32,8 @@ function contentHarness(h, blocks = ['intro', 'old text']) {
   const timers = new Map();
   const renders = [];
   const located = [];
-  let navigate;
+  const events = new Map();
+  let selection = '';
   let nextTimer = 0;
   const globals = {
     setTimeout: cb => { timers.set(++nextTimer, cb); return nextTimer; },
@@ -41,16 +42,19 @@ function contentHarness(h, blocks = ['intro', 'old text']) {
   const runner = load('src/check-runner.ts', { 'wxt/browser': { browser: h.browser } }, globals);
   const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
     '../src/check-runner': runner, '../src/protocol': protocol, '../src/corrections': corrections, '../src/markers.css': {},
-    '../src/content': { readContentBlocks: () => blocks, renderCorrections: rows => renders.push(rows),
+    '../src/content': { readContentBlocks: () => blocks, readDiagnosisSelection: () => selection, renderCorrections: rows => renders.push(rows),
       findCorrectionTarget: () => true, locateCorrection: item => { located.push(item); return true; } },
-  }, { ...globals, defineContentScript: value => value, location, document: { body: {}, querySelector: () => null, title: '教程' },
+  }, { ...globals, defineContentScript: value => value, location, document: {
+    body: {}, querySelector: () => null, title: '教程', getSelection: () => ({ isCollapsed: !selection }),
+  },
     window: { setTimeout: globals.setTimeout, getSelection: () => 'old text' },
     MutationObserver: class { observe() {} disconnect() {} } });
-  script.default.main({ addEventListener(_target, _event, cb) { navigate = cb; }, onInvalidated() {} });
+  script.default.main({ addEventListener(_target, event, cb) { events.set(event, cb); }, onInvalidated() {} });
   const listener = h.browser.message;
   return {
     renders, located,
-    navigate(href) { location.href = href; navigate(); },
+    navigate(href) { location.href = href; events.get('wxt:locationchange')(); },
+    select(quote) { selection = quote; events.get('selectionchange')(); },
     send(message) { let response; listener(message, {}, value => { response = value; }); return response; },
     async tick() {
       const scheduled = [...timers.values()];
@@ -143,11 +147,12 @@ test('拒绝授权不保存；允许后规范化地址并保存；支持恢复�
   assert.equal(h.store.backendUrl, config.DEFAULT_BACKEND_URL);
 });
 
-test('正文加载后自动检查；侧栏手动检查走同一正文流程并优先检查选中报错', async () => {
+test('全文检查结果继续显示，报错诊断使用已捕获的选区并独立显示', async () => {
   const h = harness();
   h.browser.runtime.sendMessage = async message => {
     h.calls.push(message);
-    if (message.type === 'check-create') return { id: 'check', phase: 'completed', findings: [finding], message: '已完成' };
+    if (message.type === 'check-create') return { id: 'check', phase: 'checking', findings: [finding], message: '正在检查' };
+    if (message.type === 'diagnose') return { cause: '旧 API 已移除', fix: '使用新 API', needsMoreInfo: false };
     return { corrections: [] };
   };
   const page = contentHarness(h);
@@ -163,12 +168,45 @@ test('正文加载后自动检查；侧栏手动检查走同一正文流程并�
   h.browser.tabs.sendMessage = async (_tabId, message) => page.send(message);
   const panel = await view('entrypoints/sidepanel/App.vue', h);
   assert.equal(panel.findings.value[0].quote, finding.quote);
+  assert.equal(panel.busy.value, true);
+  await panel.useSelectedText();
+  assert.match(panel.diagnosisStatus.value, /选中/);
+  assert.equal(panel.diagnosisQuote.value, '');
+  await panel.diagnose();
+  assert.equal(h.calls.some(call => call.type === 'diagnose'), false);
+  page.select('old text');
+  page.select('');
+  await panel.useSelectedText();
+  assert.equal(panel.diagnosisQuote.value, 'old text');
   panel.errorReport.value = '版本报错';
-  await panel.analyze(true);
-  assert.equal(creates().length, 2);
-  assert.equal(creates()[1].input.automatic, false);
-  assert.equal(creates()[1].input.errorReport, '版本报错');
-  assert.equal(creates()[1].input.segments.map(segment => segment.text).join(','), 'old text');
+  await panel.diagnose();
+  assert.equal(creates().length, 1);
+  const request = h.calls.find(call => call.type === 'diagnose');
+  assert.equal(request.input.quote, 'old text');
+  assert.equal(request.input.errorReport, '版本报错');
+  assert.equal(request.input.segments, undefined);
+  assert.equal(panel.diagnosis.value.fix, '使用新 API');
+  assert.equal(panel.findings.value[0].quote, finding.quote);
+});
+
+test('切换服务会清除已经读取的选区并忽略迟到的报错诊断', async () => {
+  const h = harness();
+  const pending = defer();
+  const send = h.browser.tabs.sendMessage;
+  h.browser.tabs.sendMessage = (tabId, message) => message.type === 'diagnosis-selection'
+    ? Promise.resolve({ quote: 'old text' }) : send(tabId, message);
+  h.browser.runtime.sendMessage = async message => message.type === 'diagnose' ? pending.promise : { corrections: [] };
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  await panel.useSelectedText();
+  panel.errorReport.value = '版本报错';
+  const diagnosis = panel.diagnose();
+  assert.match(panel.diagnosisStatus.value, /正在分析/);
+  h.change(B);
+  pending.resolve({ cause: '旧结果', fix: '旧建议', needsMoreInfo: false });
+  await diagnosis;
+  assert.equal(panel.diagnosis.value, null);
+  assert.equal(panel.diagnosisQuote.value, '');
+  assert.equal(panel.diagnosing.value, false);
 });
 
 test('切换文章和停止检查都会丢弃旧检查的晚到结果', async () => {

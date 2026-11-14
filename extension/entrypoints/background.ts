@@ -19,6 +19,7 @@ async function callApi(message: ApiRequest) {
   switch (message.type) {
     case 'corrections': endpoint += '?' + new URLSearchParams({ url: message.url }); break;
     case 'analyze': endpoint = '/api/analyze'; method = 'POST'; body = message.input; break;
+    case 'diagnose': endpoint = '/api/diagnose'; method = 'POST'; body = message.input; break;
     case 'share': method = 'POST'; body = message.correction; break;
     case 'withdraw': endpoint += '/' + encodeURIComponent(message.id); method = 'DELETE'; break;
     case 'check-create': endpoint = '/api/checks'; method = 'POST'; body = message.input; break;
@@ -43,7 +44,8 @@ async function callApi(message: ApiRequest) {
       options.headers = { ...options.headers, 'X-Revisit-Owner': owner };
     }
     const response = await fetch(baseUrl + endpoint, {
-      ...options, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(message.type === 'analyze' ? 75_000 : 5_000),
+      ...options, redirect: 'error', cache: 'no-store',
+      signal: AbortSignal.timeout(['analyze', 'diagnose'].includes(message.type) ? 75_000 : 5_000),
     });
     const data = await response.json();
     if (!response.ok) {
@@ -59,7 +61,7 @@ export default defineBackground(() => {
   browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.warn);
   browser.runtime.onMessage.addListener((message, sender, respond) => {
     const request = message as ApiRequest;
-    if (['corrections', 'analyze', 'share', 'withdraw', 'check-create', 'check-read', 'check-stop'].includes(request.type)) {
+    if (['corrections', 'analyze', 'diagnose', 'share', 'withdraw', 'check-create', 'check-read', 'check-stop'].includes(request.type)) {
       void callApi(request).then(respond);
       return true;
     }

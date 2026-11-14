@@ -1,5 +1,5 @@
 import { browser } from 'wxt/browser';
-import { findCorrectionTarget, locateCorrection, readContentBlocks, renderCorrections } from '../src/content';
+import { findCorrectionTarget, locateCorrection, readContentBlocks, readDiagnosisSelection, renderCorrections } from '../src/content';
 import { isZhihuContent } from '../src/protocol';
 import { groupCorrections } from '../src/corrections';
 import { createCheckRunner } from '../src/check-runner';
@@ -51,6 +51,7 @@ export default defineContentScript({
   runAt: 'document_idle',
   main(ctx) {
     let pageUrl = location.href;
+    let diagnosisSelection = '';
     let shared: SharedCorrection[] = [];
     let findings: SharedCorrection[] = [];
     let generation = 0;
@@ -110,6 +111,7 @@ export default defineContentScript({
     function updateUrl() {
       if (pageUrl === location.href) return;
       pageUrl = location.href;
+      diagnosisSelection = '';
       automaticRun = false;
       checks.reset();
       clearTimeout(automaticTimer);
@@ -119,6 +121,11 @@ export default defineContentScript({
       render();
       void refresh();
       scheduleAutomaticCheck();
+    }
+
+    function captureDiagnosisSelection() {
+      updateUrl();
+      if (document.getSelection()?.isCollapsed === false) diagnosisSelection = readDiagnosisSelection();
     }
 
     const observer = new MutationObserver(records => {
@@ -137,6 +144,8 @@ export default defineContentScript({
     });
     observer.observe(document.body, { subtree: true, childList: true, characterData: true });
     ctx.addEventListener(window, 'wxt:locationchange', updateUrl);
+    ctx.addEventListener(document, 'selectionchange', captureDiagnosisSelection);
+    ctx.addEventListener(document, 'pointerdown', () => { diagnosisSelection = ''; }, { capture: true });
     ctx.onInvalidated(() => {
       disposed = true;
       observer.disconnect();
@@ -151,6 +160,11 @@ export default defineContentScript({
       updateUrl();
       if (message.type === 'page-content') {
         respond(isZhihuContent(location.href) ? extractPage(location.href) : null);
+      }
+      if (message.type === 'diagnosis-selection') {
+        if (message.url !== pageUrl || !isZhihuContent(pageUrl)) { respond(null); return; }
+        captureDiagnosisSelection();
+        respond({ quote: diagnosisSelection });
       }
       if (message.type === 'check-state') respond({ url: location.href, serviceUrl, state: checks.state(), run: checks.run() });
       if (message.type === 'stop-check') {

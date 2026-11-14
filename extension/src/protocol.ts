@@ -49,6 +49,19 @@ export interface AnalysisRequest {
   evidence?: { url: string; excerpt: string }[];
 }
 
+export interface DiagnosisInput {
+  sourceUrl: string;
+  quote: string;
+  errorReport: string;
+  targetEnvironment?: string;
+}
+
+export interface DiagnosisResult {
+  cause: string;
+  fix: string;
+  needsMoreInfo: boolean;
+}
+
 export interface CheckInput extends AnalysisRequest {
   title: string;
   automatic: boolean;
@@ -65,6 +78,7 @@ export interface CheckState extends AnalysisResult {
 
 export type ApiRequest =
   | { type: 'corrections'; url: string }
+  | { type: 'diagnose'; serviceUrl: string; input: DiagnosisInput }
   | { type: 'analyze'; serviceUrl: string; input: AnalysisRequest }
   | { type: 'withdraw'; serviceUrl: string; id: string }
   | { type: 'check-create'; serviceUrl: string; input: CheckInput }
@@ -73,6 +87,7 @@ export type ApiRequest =
 
 export type PageRequest =
   | { type: 'page-content' }
+  | { type: 'diagnosis-selection'; url: string }
   | { type: 'check-state' }
   | { type: 'stop-check'; url: string; serviceUrl: string; run: number }
   | { type: 'start-check'; url: string; serviceUrl: string; context: Pick<AnalysisRequest, 'errorReport' | 'targetEnvironment' | 'evidence'> }

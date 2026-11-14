@@ -4,7 +4,7 @@ import { browser } from 'wxt/browser';
 import { isZhihuContent } from '../../src/protocol';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../../src/backend-config';
 import { correctionKey, groupCorrections } from '../../src/corrections';
-import type { CheckState, Finding, PageContent, SelectedCorrection, SharedCorrection } from '../../src/protocol';
+import type { CheckState, DiagnosisResult, Finding, PageContent, SelectedCorrection, SharedCorrection } from '../../src/protocol';
 
 const page = ref<PageContent | null>(null);
 const activeTabId = ref<number>();
@@ -12,7 +12,11 @@ const shared = ref<SharedCorrection[]>([]);
 const findings = ref<Finding[]>([]);
 const selectedCorrection = ref<SharedCorrection | null>(null);
 const locationError = ref('');
+const diagnosisQuote = ref('');
 const errorReport = ref('');
+const diagnosis = ref<DiagnosisResult | null>(null);
+const diagnosisStatus = ref('');
+const diagnosing = ref(false);
 const environment = ref('');
 const sourceUrl = ref('');
 const sourceExcerpt = ref('');
@@ -32,6 +36,66 @@ let refreshNumber = 0;
 let activeAnalysis = 0;
 let locationRequest = 0;
 let checkRead = 0;
+let diagnosisRun = 0;
+
+function resetDiagnosis() {
+  diagnosisRun++;
+  diagnosisQuote.value = '';
+  errorReport.value = '';
+  diagnosis.value = null;
+  diagnosisStatus.value = '';
+  diagnosing.value = false;
+}
+
+async function useSelectedText() {
+  const tabId = activeTabId.value;
+  const url = page.value?.url;
+  if (tabId === undefined || !url || diagnosing.value) return;
+  const run = ++diagnosisRun;
+  const selected = await browser.tabs.sendMessage(tabId, { type: 'diagnosis-selection', url }).catch(() => null);
+  if (run !== diagnosisRun) return;
+  if (!selected?.quote) {
+    diagnosisStatus.value = '请在知乎正文里选中同一段中的文字或代码，再点「读取选中原文」。';
+    return;
+  }
+  if (diagnosisQuote.value !== selected.quote) {
+    diagnosisQuote.value = selected.quote;
+    errorReport.value = '';
+    diagnosis.value = null;
+  }
+  diagnosisStatus.value = '';
+}
+
+async function diagnose() {
+  const sourceUrl = page.value?.url;
+  const quote = diagnosisQuote.value;
+  if (!sourceUrl || !quote || diagnosing.value) return;
+  const error = errorReport.value.trim();
+  if (!error) {
+    diagnosisStatus.value = '请先粘贴遇到的报错。';
+    return;
+  }
+  const run = ++diagnosisRun;
+  diagnosing.value = true;
+  diagnosis.value = null;
+  diagnosisStatus.value = '正在分析这段原文和报错…';
+  try {
+    const result = await browser.runtime.sendMessage({ type: 'diagnose', serviceUrl: serviceUrl.value, input: {
+      sourceUrl, quote, errorReport: error, targetEnvironment: environment.value.trim() || undefined,
+    } }) as (DiagnosisResult & { error?: string }) | undefined;
+    if (run !== diagnosisRun) return;
+    if (result?.error || !result?.cause || !result.fix) {
+      diagnosisStatus.value = result?.error || '没有收到诊断结果，请重试。';
+      return;
+    }
+    diagnosis.value = result;
+    diagnosisStatus.value = '';
+  } catch {
+    if (run === diagnosisRun) diagnosisStatus.value = '诊断请求未完成，请检查服务连接后重试。';
+  } finally {
+    if (run === diagnosisRun) diagnosing.value = false;
+  }
+}
 
 function ownedIds(finding: Finding): string[] {
   if (!page.value) return [];
@@ -139,6 +203,7 @@ async function refresh() {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   if (run !== refreshNumber) return;
   if (tab?.id === undefined || !tab.url || !isZhihuContent(tab.url)) {
+    resetDiagnosis();
     page.value = null;
     activeTabId.value = undefined;
     shared.value = [];
@@ -163,7 +228,7 @@ async function refresh() {
     findings.value = [];
     shared.value = [];
     selectedCorrection.value = null;
-    errorReport.value = '';
+    resetDiagnosis();
     environment.value = '';
     sourceUrl.value = '';
     sourceExcerpt.value = '';
@@ -198,14 +263,10 @@ async function refresh() {
   await loadSelected(tabId, current.url, run);
 }
 
-async function analyze(withError: boolean) {
+async function analyze() {
   const tabId = activeTabId.value;
   const current = page.value;
   if (tabId === undefined || !current || busy.value) return;
-  if (withError && !errorReport.value.trim()) {
-    status.value = '请先填写遇到的报错。';
-    return;
-  }
   if ((sourceUrl.value.trim() || sourceExcerpt.value.trim())
     && (!safeLink(sourceUrl.value.trim()) || !sourceExcerpt.value.trim())) {
     status.value = '补充依据时，请同时填写有效链接和相关原文。';
@@ -219,7 +280,6 @@ async function analyze(withError: boolean) {
   status.value = '';
   const result = await browser.tabs.sendMessage(tabId, {
     type: 'start-check', url: current.url, serviceUrl: backend, context: {
-      ...(withError ? { errorReport: errorReport.value.trim() } : {}),
       ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
       ...(sourceExcerpt.value.trim() ? { evidence: [{ url: sourceUrl.value.trim(), excerpt: sourceExcerpt.value.trim() }] } : {}),
     },
@@ -303,6 +363,7 @@ const onTabActivated = () => { void refresh(); };
 
 const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
   if (area === 'local' && changes[BACKEND_URL_KEY]) {
+    resetDiagnosis();
     refreshNumber++;
     activeAnalysis++;
     serviceUrl.value = '';
@@ -354,7 +415,7 @@ onUnmounted(() => {
   <main>
     <template v-if="page">
       <p class="page-title">{{ page.title }}</p>
-      <button class="primary check" type="button" :disabled="busy || sharing !== null" @click="analyze(false)">检查这篇教程</button>
+      <button class="primary check" type="button" :disabled="busy || sharing !== null" @click="analyze">检查这篇教程</button>
       <button v-if="busy" class="check" type="button" @click="stopAnalysis">停止检查</button>
       <div v-if="pageNeedsReload" class="notice" role="status">
         <p>插件暂时无法读取这篇知乎文章。刷新文章后可继续检查。</p>
@@ -376,8 +437,21 @@ onUnmounted(() => {
 
       <details>
         <summary>我遇到了报错</summary>
-        <label>报错信息<textarea v-model="errorReport" maxlength="2000" rows="3" placeholder="选中原文出错的那一步，再粘贴报错"></textarea></label>
-        <button type="button" :disabled="busy || sharing !== null" @click="analyze(true)">诊断这一步</button>
+        <p class="diagnosis-hint">在知乎正文选中出错的文字或代码。</p>
+        <button type="button" :disabled="diagnosing" @click="useSelectedText">读取选中原文</button>
+        <template v-if="diagnosisQuote">
+          <blockquote aria-label="选中的原文">{{ diagnosisQuote }}</blockquote>
+          <label>报错信息<textarea v-model="errorReport" :disabled="diagnosing" maxlength="2000" rows="3" placeholder="粘贴运行时看到的报错"></textarea></label>
+          <button type="button" :disabled="diagnosing" @click="diagnose">{{ diagnosing ? '正在诊断…' : '诊断这一步' }}</button>
+        </template>
+        <p v-if="diagnosisStatus" class="diagnosis-hint" role="status">{{ diagnosisStatus }}</p>
+        <div v-if="diagnosis" class="diagnosis-result" role="status">
+          <p class="verification">{{ diagnosis.needsMoreInfo ? '需要补充信息' : 'AI 诊断建议 · 待验证' }}</p>
+          <strong>报错原因</strong>
+          <pre>{{ diagnosis.cause }}</pre>
+          <strong>{{ diagnosis.needsMoreInfo ? '下一步排查' : '修复方法' }}</strong>
+          <pre>{{ diagnosis.fix }}</pre>
+        </div>
       </details>
       <details>
         <summary>补充环境和版本依据（选填）</summary>
@@ -435,6 +509,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .reload { margin-top: 8px; }
 details, .card { background: #fff; border: 1px solid #e0e7f1; border-radius: 9px; padding: 12px; margin-bottom: 10px; overflow-wrap: anywhere; }
 details summary { cursor: pointer; font-weight: 500; }
+.diagnosis-hint { margin: 8px 0; color: #445672; }
+.diagnosis-result { margin-top: 12px; padding: 10px 12px; border-radius: 7px; background: #f1f6fe; }
 label { display: block; margin: 10px 0; color: #465971; }
 input, textarea { display: block; width: 100%; padding: 7px; margin-top: 4px; border: 1px solid #dce5f1; border-radius: 5px; color: #17253b; }
 textarea { resize: vertical; }
