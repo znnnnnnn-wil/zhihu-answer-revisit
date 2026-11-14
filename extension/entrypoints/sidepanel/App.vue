@@ -1,173 +1,24 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { browser } from 'wxt/browser';
+import { correctionKey } from '../../src/corrections';
 import { safeLink } from '../../src/sidepanel/safe-link';
-import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
-import { correctionKey, groupCorrections } from '../../src/corrections';
-import type { Finding, SelectedCorrection, SharedCorrection } from '../../src/protocol';
+import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
+import { useCorrections } from '../../src/sidepanel/use-corrections';
 
 const session = usePageSession();
-const { page, activeTabId, serviceUrl, findings, status, checkStatus, pageNeedsReload, reloadingPage,
-  busy, pageLabel, refresh, readCheck, analyze, stopAnalysis, reloadPage } = session;
-const shared = ref<SharedCorrection[]>([]);
-const selectedCorrection = ref<SharedCorrection | null>(null);
-const locationError = ref('');
+const {
+  page, serviceUrl, findings, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  refresh, readCheck, analyze, stopAnalysis, reloadPage,
+} = session;
 const {
   diagnosisQuote, errorReport, diagnosis, diagnosisStatus, diagnosing, environment, sourceUrl, sourceExcerpt,
   useSelectedText, diagnose,
 } = useDiagnosis(session);
-const connection = ref('');
-const sharing = ref<number | null>(null);
-const sharedGroups = computed(() => groupCorrections(shared.value));
-const sharedFindings = computed(() => new Set(findings.value.flatMap((item, index) => ownedIds(item).length ? [index] : [])));
-const visibleFindings = computed(() => findings.value.map((item, index) => ({ item, index }))
-  .filter(({ index }) => !sharedFindings.value.has(index)));
-let locationRequest = 0;
-function ownedIds(finding: Finding): string[] {
-  if (!page.value) return [];
-  const key = correctionKey({ sourceUrl: page.value.url, quote: finding.quote });
-  return sharedGroups.value.find(group => correctionKey(group.correction) === key)?.withdrawIds ?? [];
-}
-
-function showCorrection(correction: SharedCorrection) {
-  locationRequest++;
-  locationError.value = '';
-  selectedCorrection.value = correction;
-}
-
-async function selectSharedCorrection(correction: SharedCorrection) {
-  showCorrection(correction);
-  const run = locationRequest;
-  const tabId = activeTabId.value;
-  const url = page.value?.url;
-  const backend = serviceUrl.value;
-  if (tabId === undefined || !url) return;
-  const result = await browser.tabs.sendMessage(tabId, {
-    type: 'locate-correction', url, serviceUrl: backend, correction,
-  }).catch(() => null);
-  if (!result?.located && run === locationRequest && activeTabId.value === tabId
-    && page.value?.url === url && serviceUrl.value === backend && selectedCorrection.value?.id === correction.id) {
-    locationError.value = '暂时无法定位原文。请展开正文或刷新后重试。';
-  }
-}
-
-async function loadSelected(tabId: number, url: string, stillCurrent: () => boolean) {
-  const key = 'correction-' + tabId;
-  const result = await browser.storage.session.get(key);
-  if (!stillCurrent()) return;
-  const marker = result[key] as SelectedCorrection | undefined;
-  if (marker?.url === url && marker.serviceUrl === serviceUrl.value && Date.now() - marker.timestamp < 30_000) {
-    showCorrection(marker.correction);
-    await browser.storage.session.remove(key);
-  }
-}
-
-async function share(index: number, finding: Finding) {
-  const current = page.value;
-  const tabId = activeTabId.value;
-  if (!current || tabId === undefined || sharing.value !== null) return;
-  const snapshot = session.capture();
-  if (!snapshot) return;
-  const stillCurrent = () => session.isAnalysisCurrent(snapshot);
-  sharing.value = index;
-  try {
-    const result = await browser.runtime.sendMessage({
-      type: 'share', serviceUrl: serviceUrl.value,
-      correction: {
-        sourceUrl: current.url, quote: finding.quote, summary: finding.summary,
-        affectedVersions: finding.affectedVersions, suggestion: finding.suggestion,
-        evidenceUrl: finding.evidenceUrl,
-      },
-    });
-    if (!stillCurrent()) return;
-    if (result.error) { status.value = result.error; return; }
-    shared.value = [...shared.value.filter(item => item.id !== result.correction.id), result.correction];
-    status.value = '已共享这条勘误。';
-    await browser.tabs.sendMessage(tabId, { type: 'refresh-corrections' });
-    await refresh();
-  } catch {
-    if (stillCurrent()) {
-      status.value = '共享请求未完成，请检查后端连接。';
-    }
-  } finally {
-    if (stillCurrent()) sharing.value = null;
-  }
-}
-
-async function withdraw(ids: string[]) {
-  const current = page.value;
-  const tabId = activeTabId.value;
-  const backend = serviceUrl.value;
-  const snapshot = session.capture();
-  if (!snapshot || !current || tabId === undefined || busy.value || sharing.value !== null) return;
-  const stillCurrent = () => session.isAnalysisCurrent(snapshot);
-  sharing.value = -1;
-  try {
-    for (const id of ids) {
-      const result = await browser.runtime.sendMessage({ type: 'withdraw', serviceUrl: backend, id });
-      if (result.error) throw new Error(result.error);
-    }
-    if (stillCurrent()) {
-      selectedCorrection.value = null;
-      status.value = '已撤回我的分享。';
-    }
-  } catch (error) {
-    if (stillCurrent()) status.value = error instanceof Error ? error.message : '撤回未完成，请重试。';
-  } finally {
-    if (stillCurrent()) {
-      await browser.tabs.sendMessage(tabId, { type: 'refresh-corrections' }).catch(() => {});
-      await refresh().catch(() => { status.value = '请刷新文章确认最新共享状态。'; });
-      if (stillCurrent()) sharing.value = null;
-    }
-  }
-}
-
-const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
-  if (area !== 'session' || activeTabId.value === undefined || !page.value) return;
-  const key = 'correction-' + activeTabId.value;
-  const marker = changes[key]?.newValue as SelectedCorrection | undefined;
-  if (marker?.correction && marker.url === page.value.url && marker.serviceUrl === serviceUrl.value) {
-    showCorrection(marker.correction);
-    void browser.storage.session.remove(key);
-  }
-};
-
-watch(selectedCorrection, correction => {
-  if (correction) window.scrollTo({ top: 0, behavior: 'smooth' });
-});
-
-session.onReset(() => {
-  shared.value = [];
-  selectedCorrection.value = null;
-  connection.value = '';
-  sharing.value = null;
-});
-session.onAnalysisStart(() => { selectedCorrection.value = null; });
-session.onPageLoaded(async (snapshot, stillCurrent) => {
-  if (pageNeedsReload.value) {
-    shared.value = [];
-    connection.value = '';
-    return;
-  }
-  const { tabId, url } = snapshot;
-  const result = await browser.runtime.sendMessage({ type: 'corrections', url });
-  if (!stillCurrent()) return;
-  try {
-    const matching = await browser.tabs.sendMessage(tabId, {
-      type: 'filter-corrections', corrections: result?.corrections ?? [],
-    });
-    if (!stillCurrent()) return;
-    shared.value = matching ?? [];
-  } catch {
-    if (!stillCurrent()) return;
-    shared.value = [];
-  }
-  connection.value = result?.error ?? '';
-  await loadSelected(tabId, url, stillCurrent);
-});
-onMounted(() => browser.storage.onChanged.addListener(onStorageChanged));
-onUnmounted(() => browser.storage.onChanged.removeListener(onStorageChanged));
+const {
+  shared, selectedCorrection, locationError, connection, sharing, sharedGroups, sharedFindings, visibleFindings,
+  selectSharedCorrection, share, withdraw,
+} = useCorrections(session);
 </script>
 
 <template>
