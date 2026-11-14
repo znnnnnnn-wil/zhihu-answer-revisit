@@ -1,5 +1,6 @@
 import { browser } from 'wxt/browser';
 import type { ApiRequest } from '../src/protocol';
+import { isApiRequest, isRuntimeRequest } from '../src/protocol';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, backendPermission, normalizeBackendUrl } from '../src/backend-config';
 
 let ownerPromise: Promise<string> | undefined;
@@ -60,12 +61,11 @@ async function callApi(message: ApiRequest) {
 export default defineBackground(() => {
   browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.warn);
   browser.runtime.onMessage.addListener((message, sender, respond) => {
-    const request = message as ApiRequest;
-    if (['corrections', 'analyze', 'diagnose', 'share', 'withdraw', 'check-create', 'check-read', 'check-stop'].includes(request.type)) {
-      void callApi(request).then(respond);
+    if (isApiRequest(message)) {
+      void callApi(message).then(respond);
       return true;
     }
-    if (message.type === 'open-correction' && sender.tab?.id !== undefined) {
+    if (isRuntimeRequest(message) && message.type === 'open-correction' && sender.tab?.id !== undefined) {
       const tabId = sender.tab.id;
       void browser.sidePanel.open({ tabId }).catch(console.warn);
       void browser.storage.session.set({ ['correction-' + tabId]: {

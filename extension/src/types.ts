@@ -1,0 +1,88 @@
+export interface Correction {
+  id: string;
+  sourceUrl: string;
+  quote: string;
+  summary: string;
+  affectedVersions: string;
+  suggestion: string;
+  evidenceUrl: string;
+}
+
+export interface Segment {
+  id: string;
+  text: string;
+}
+
+export interface PageContent {
+  url: string;
+  title: string;
+  segments: Segment[];
+  selection: string;
+  totalCharacters?: number;
+  omittedCharacters?: number;
+}
+
+export interface Finding {
+  segmentId: string;
+  quote: string;
+  summary: string;
+  affectedVersions: string;
+  suggestion: string;
+  evidenceUrl: string;
+}
+
+export interface AnalysisResult {
+  findings: Finding[];
+  message?: string;
+}
+
+export type SharedCorrection = Correction & {
+  verificationStatus?: 'reader-confirmed' | 'reproduced';
+  verifiedEnvironment?: string;
+  canWithdraw?: boolean;
+};
+
+export interface SelectedCorrection {
+  correction: SharedCorrection;
+  serviceUrl: string;
+  url?: string;
+  timestamp: number;
+}
+
+export interface AnalysisRequest {
+  sourceUrl: string;
+  segments: Segment[];
+  errorReport?: string;
+  targetEnvironment?: string;
+  evidence?: { url: string; excerpt: string }[];
+}
+
+export interface DiagnosisInput {
+  sourceUrl: string;
+  quote: string;
+  errorReport: string;
+  targetEnvironment?: string;
+  referenceUrl?: string;
+  referenceExcerpt?: string;
+}
+
+export interface DiagnosisResult {
+  cause: string;
+  fix: string;
+  needsMoreInfo: boolean;
+}
+
+export interface CheckInput extends AnalysisRequest {
+  title: string;
+  automatic: boolean;
+  omittedCharacters?: number;
+}
+
+export interface CheckState extends AnalysisResult {
+  id: string;
+  phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';
+  message: string;
+  checked: number;
+  total: number;
+  omittedCharacters?: number;
+}
