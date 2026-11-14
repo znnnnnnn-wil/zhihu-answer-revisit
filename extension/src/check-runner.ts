@@ -1,7 +1,8 @@
-import { browser } from 'wxt/browser';
+import { sendApiMessage } from './messaging';
+import type { MessagingClient } from './messaging';
 import type { CheckInput, CheckState } from './protocol';
 
-export function createCheckRunner(onChange: (state: CheckState | undefined) => void) {
+export function createCheckRunner(onChange: (state: CheckState | undefined) => void, client?: MessagingClient) {
   let current: CheckState | undefined;
   let service = '';
   let generation = 0;
@@ -24,14 +25,14 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
     generation++;
     clearTimeout(timer);
     publish({ ...state, phase: 'stopped', message: '已停止检查，保留已完成的结果。' });
-    if (state.id) void browser.runtime.sendMessage({ type: 'check-stop', serviceUrl: service, id: state.id }).catch(() => {});
+    if (state.id) void sendApiMessage({ type: 'check-stop', serviceUrl: service, id: state.id }, client).catch(() => {});
   }
   async function poll(id: string, run: number) {
     if (run !== generation) return;
     try {
-      const result = await browser.runtime.sendMessage({ type: 'check-read', serviceUrl: service, id });
+      const result = await sendApiMessage({ type: 'check-read', serviceUrl: service, id }, client);
       if (run !== generation) return;
-      if (result.error) throw new Error(result.error);
+      if (result.error !== undefined) throw new Error(result.error);
       publish({ ...result, omittedCharacters: current?.omittedCharacters });
       if (running()) timer = setTimeout(() => { void poll(id, run); }, 1500);
     } catch (error) {
@@ -48,14 +49,14 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
       omittedCharacters: input.omittedCharacters,
       message: input.automatic ? '正在判断这篇文章是否为教程…' : '正在开始检查…' });
     try {
-      const result = await browser.runtime.sendMessage({ type: 'check-create', serviceUrl, input });
+      const result = await sendApiMessage({ type: 'check-create', serviceUrl, input }, client);
       if (run !== generation) {
         if (result.id && cancelledStarts.has(run)) {
-          void browser.runtime.sendMessage({ type: 'check-stop', serviceUrl, id: result.id }).catch(() => {});
+          void sendApiMessage({ type: 'check-stop', serviceUrl, id: result.id }, client).catch(() => {});
         }
         return;
       }
-      if (result.error) throw new Error(result.error);
+      if (result.error !== undefined) throw new Error(result.error);
       publish({ ...result, omittedCharacters: input.omittedCharacters });
       if (running()) timer = setTimeout(() => { void poll(result.id, run); }, 1500);
     } catch (error) {

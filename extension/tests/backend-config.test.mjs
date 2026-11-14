@@ -17,8 +17,9 @@ function load(file, imports = {}, globals = {}) {
   return exports;
 }
 const config = load('src/backend-config.ts');
-const protocol = load('src/protocol.ts');
-const corrections = load('src/corrections.ts');
+const zhihuUrl = load('src/zhihu-url.ts');
+const protocol = load('src/protocol.ts', { './zhihu-url': zhihuUrl });
+const corrections = load('src/corrections.ts', { './zhihu-url': zhihuUrl });
 const A = 'https://a.example/revisit';
 const B = 'https://b.example';
 const url = 'https://zhuanlan.zhihu.com/p/123';
@@ -39,9 +40,10 @@ function contentHarness(h, blocks = ['intro', 'old text']) {
     setTimeout: cb => { timers.set(++nextTimer, cb); return nextTimer; },
     clearTimeout: id => timers.delete(id),
   };
-  const runner = load('src/check-runner.ts', { 'wxt/browser': { browser: h.browser } }, globals);
+  const messaging = load('src/messaging.ts', { 'wxt/browser': { browser: h.browser } });
+  const runner = load('src/check-runner.ts', { './messaging': messaging }, globals);
   const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
-    '../src/check-runner': runner, '../src/protocol': protocol, '../src/corrections': corrections, '../src/markers.css': {},
+    '../src/check-runner': runner, '../src/messaging': messaging, '../src/protocol': protocol, '../src/corrections': corrections, '../src/markers.css': {},
     '../src/content': { readContentBlocks: () => blocks, readDiagnosisSelection: () => selection, renderCorrections: rows => renders.push(rows),
       findCorrectionTarget: () => true, locateCorrection: item => { located.push(item); return true; } },
   }, { ...globals, defineContentScript: value => value, location, document: {
@@ -113,7 +115,7 @@ test('地址校验保留路径前缀，拒绝非 HTTPS 云端、凭据和参数'
 test('后台使用保存的服务与固定路由，拒绝过期分享和缺少站点权限的请求', async () => {
   const h = harness();
   const fetched = [];
-  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config }, {
+  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config, '../src/protocol': protocol }, {
     defineBackground: cb => cb(), fetch: async (address, options) => { fetched.push({ address, options }); return { ok: true, json: async () => ({ corrections: [] }) }; },
   });
   const request = message => new Promise(resolve => h.browser.message(message, {}, resolve));
@@ -436,7 +438,7 @@ test('同原句合并卡片保留本人撤回 ID，已复现优先且不同回�
 test('并发初始化共享凭据，按服务派生且不向模型发送', async () => {
   const h = harness();
   const fetched = [];
-  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config }, {
+  load('entrypoints/background.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config, '../src/protocol': protocol }, {
     defineBackground: cb => cb(), fetch: async (address, options) => {
       fetched.push({ address, options });
       return { ok: true, json: async () => ({ corrections: [] }) };

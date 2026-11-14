@@ -1,10 +1,11 @@
 import { browser } from 'wxt/browser';
 import { findCorrectionTarget, locateCorrection, readContentBlocks, readDiagnosisSelection, renderCorrections } from '../src/content';
-import { isZhihuContent } from '../src/protocol';
+import { isPageRequest, isZhihuContent } from '../src/protocol';
+import { sendApiMessage, sendRuntimeMessage } from '../src/messaging';
 import { groupCorrections } from '../src/corrections';
 import { createCheckRunner } from '../src/check-runner';
 import { AUTO_CHECK_KEY, BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
-import type { PageContent, PageRequest, SharedCorrection } from '../src/protocol';
+import type { PageContent, SharedCorrection } from '../src/protocol';
 import '../src/markers.css';
 
 function extractPage(url: string, prioritizeSelection = true): PageContent {
@@ -68,7 +69,7 @@ export default defineContentScript({
         ...finding, id: 'preview-' + index, sourceUrl: location.href,
       }));
       render();
-      void browser.runtime.sendMessage({ type: 'check-updated' }).catch(() => {});
+      void sendRuntimeMessage({ type: 'check-updated' }).catch(() => {});
     });
 
     function scheduleAutomaticCheck(bodyChanged = false) {
@@ -90,7 +91,7 @@ export default defineContentScript({
 
     function render() {
       renderCorrections(groupCorrections([...shared, ...findings]).map(group => group.correction), correction => {
-        void browser.runtime.sendMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
+        void sendRuntimeMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
       });
     }
 
@@ -99,7 +100,7 @@ export default defineContentScript({
       const request = ++generation;
       if (!isZhihuContent(requestedUrl)) return;
       try {
-        const result = await browser.runtime.sendMessage({ type: 'corrections', url: requestedUrl });
+        const result = await sendApiMessage({ type: 'corrections', url: requestedUrl });
         if (generation !== request || location.href !== requestedUrl) return;
         if (result?.corrections) shared = result.corrections;
         render();
@@ -156,7 +157,8 @@ export default defineContentScript({
     });
 
     const listener: Parameters<typeof browser.runtime.onMessage.addListener>[0] = (raw, _sender, respond) => {
-      const message = raw as PageRequest;
+      if (!isPageRequest(raw)) return;
+      const message = raw;
       updateUrl();
       if (message.type === 'page-content') {
         respond(isZhihuContent(location.href) ? extractPage(location.href) : null);

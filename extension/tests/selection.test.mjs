@@ -5,15 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
-import ts from 'typescript';
+import { browserModule } from './helpers/browser-module.mjs';
 
 const browser = process.env.ZHIHU_TEST_BROWSER;
 
 test('真实浏览器读取跨段正文并保留代码格式', { skip: !browser }, () => {
-  const source = readFileSync(new URL('../src/content.ts', import.meta.url), 'utf8');
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  });
+  const contentModule = browserModule('src/content.ts');
   const css = readFileSync(new URL('../src/markers.css', import.meta.url), 'utf8');
   const prefix = join(tmpdir(), 'zhihu-selection-');
   const directory = mkdtempSync(prefix);
@@ -22,8 +19,7 @@ test('真实浏览器读取跨段正文并保留代码格式', { skip: !browser 
     writeFileSync(fixture, `<!doctype html><meta charset="utf-8"><style>${css}</style>
       <div class="Post-RichText" id="body"><p id="a">First paragraph</p><pre><code><span>if ready:</span>\n    <span>run()</span></code></pre><button class="zhihu-revisit-marker" data-zhihu-revisit-marker="1">Update</button><p id="b">Second paragraph</p></div>
       <aside id="aside">Outside article</aside><pre id="result"></pre><script>
-      const exports = {};
-      ${outputText}
+      const exports = ${contentModule};
       Object.defineProperty(document, 'URL', { value: 'https://zhuanlan.zhihu.com/p/123' });
       const selection = window.getSelection();
       const body = document.getElementById('body');

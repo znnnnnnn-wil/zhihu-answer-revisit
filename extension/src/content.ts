@@ -1,14 +1,8 @@
-export interface Correction {
-  id: string;
-  sourceUrl: string;
-  quote: string;
-  summary: string;
-  affectedVersions: string;
-  suggestion: string;
-  evidenceUrl: string;
-}
+import type { Correction } from './types';
+import { parseZhihuSource as parseSource } from './zhihu-url';
+import type { ZhihuSource as Source } from './zhihu-url';
 
-type Source = { kind: 'article' | 'answer' | 'question'; id: string };
+export type { Correction } from './types';
 
 const markerSelector = '[data-zhihu-revisit-marker]';
 const answerSelector = '.AnswerItem, [data-answer-id], [itemtype$="/Answer"]';
@@ -21,28 +15,6 @@ const excludedSelector = [
   '[class*="CommentList"]', '[class*="CommentItem"]', '[id*="comment"]',
   markerSelector,
 ].join(', ');
-
-function parseSource(input: string): Source | null {
-  let url: URL;
-  try {
-    url = new URL(input);
-  } catch {
-    return null;
-  }
-
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
-  if (!['zhihu.com', 'www.zhihu.com', 'zhuanlan.zhihu.com'].includes(url.hostname)) return null;
-
-  const path = url.pathname.replace(/^\/en(?=\/)/, '').replace(/\/$/, '');
-  const answer = path.match(/^\/(?:question\/\d+\/)?answer\/(\d+)$/);
-  if (answer?.[1]) return { kind: 'answer', id: answer[1] };
-
-  const article = path.match(/^\/(?:p|article)\/(\d+)$/);
-  if (article?.[1]) return { kind: 'article', id: article[1] };
-
-  const question = path.match(/^\/question\/(\d+)$/);
-  return question?.[1] ? { kind: 'question', id: question[1] } : null;
-}
 
 function answerId(scope: HTMLElement): string | undefined {
   const declaredId = scope.dataset.answerId || scope.dataset.id || scope.getAttribute('name');

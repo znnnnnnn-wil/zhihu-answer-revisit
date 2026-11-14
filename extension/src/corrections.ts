@@ -1,10 +1,10 @@
-import type { SharedCorrection } from './protocol';
+import type { SharedCorrection } from './types';
+import { parseZhihuSource } from './zhihu-url';
 
 export function correctionKey(item: { sourceUrl: string; quote: string }): string {
-  const path = new URL(item.sourceUrl).pathname;
-  const kind = path.includes('/answer/') ? 'answer' : 'article';
-  const id = path.match(/\/(\d+)\/?$/)?.[1];
-  return JSON.stringify([kind, id, item.quote.normalize('NFC').replace(/\s+/g, ' ').trim()]);
+  const source = parseZhihuSource(item.sourceUrl);
+  return JSON.stringify([source?.kind ?? 'unknown', source?.id ?? item.sourceUrl,
+    item.quote.normalize('NFC').replace(/\s+/g, ' ').trim()]);
 }
 
 export function groupCorrections(items: SharedCorrection[]) {

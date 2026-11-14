@@ -1,83 +1,7 @@
-import type { Correction } from './content';
+import type { AnalysisRequest, AnalysisResult, CheckInput, CheckState, DiagnosisInput, DiagnosisResult, PageContent, SharedCorrection } from './types';
 
-export interface Segment {
-  id: string;
-  text: string;
-}
-
-export interface PageContent {
-  url: string;
-  title: string;
-  segments: Segment[];
-  selection: string;
-  totalCharacters?: number;
-  omittedCharacters?: number;
-}
-
-export interface Finding {
-  segmentId: string;
-  quote: string;
-  summary: string;
-  affectedVersions: string;
-  suggestion: string;
-  evidenceUrl: string;
-}
-
-export interface AnalysisResult {
-  findings: Finding[];
-  message?: string;
-}
-
-export type SharedCorrection = Correction & {
-  verificationStatus?: 'reader-confirmed' | 'reproduced';
-  verifiedEnvironment?: string;
-  canWithdraw?: boolean;
-};
-
-export interface SelectedCorrection {
-  correction: SharedCorrection;
-  serviceUrl: string;
-  url?: string;
-  timestamp: number;
-}
-
-export interface AnalysisRequest {
-  sourceUrl: string;
-  segments: Segment[];
-  errorReport?: string;
-  targetEnvironment?: string;
-  evidence?: { url: string; excerpt: string }[];
-}
-
-export interface DiagnosisInput {
-  sourceUrl: string;
-  quote: string;
-  errorReport: string;
-  targetEnvironment?: string;
-  referenceUrl?: string;
-  referenceExcerpt?: string;
-}
-
-export interface DiagnosisResult {
-  cause: string;
-  fix: string;
-  needsMoreInfo: boolean;
-}
-
-export interface CheckInput extends AnalysisRequest {
-  title: string;
-  automatic: boolean;
-  omittedCharacters?: number;
-}
-
-export interface CheckState extends AnalysisResult {
-  id: string;
-  phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';
-  message: string;
-  checked: number;
-  total: number;
-  omittedCharacters?: number;
-}
+export type * from './types';
+export { isZhihuContent } from './zhihu-url';
 
 export type ApiRequest =
   | { type: 'corrections'; url: string }
@@ -87,6 +11,20 @@ export type ApiRequest =
   | { type: 'check-create'; serviceUrl: string; input: CheckInput }
   | { type: 'check-read' | 'check-stop'; serviceUrl: string; id: string }
   | { type: 'share'; serviceUrl: string; correction: Omit<SharedCorrection, 'id' | 'verificationStatus'> };
+
+export interface ApiResponseMap {
+  corrections: { corrections: SharedCorrection[] };
+  diagnose: DiagnosisResult;
+  analyze: AnalysisResult;
+  withdraw: { withdrawn: boolean };
+  'check-create': CheckState;
+  'check-read': CheckState;
+  'check-stop': CheckState;
+  share: { correction: SharedCorrection };
+}
+
+export type ApiResult<T> = (T & { error?: never }) | ({ error: string } & Partial<T>);
+export type ApiResponse<T extends ApiRequest> = ApiResult<ApiResponseMap[T['type']]>;
 
 export type PageRequest =
   | { type: 'page-content' }
@@ -98,15 +36,45 @@ export type PageRequest =
   | { type: 'locate-correction'; url: string; serviceUrl: string; correction: SharedCorrection }
   | { type: 'refresh-corrections' };
 
-export function isZhihuContent(value: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== 'https:') return false;
-  if (url.hostname === 'zhuanlan.zhihu.com') return /^\/p\/\d+\/?$/.test(url.pathname);
-  return url.hostname === 'www.zhihu.com'
-    && /^\/(?:question\/\d+\/answer\/\d+|en\/(?:article|answer)\/\d+)\/?$/.test(url.pathname);
+export interface PageResponseMap {
+  'page-content': PageContent | null;
+  'diagnosis-selection': { quote: string } | null;
+  'check-state': { url: string; serviceUrl: string; state?: CheckState; run: number };
+  'stop-check': { stopped: boolean };
+  'start-check': { started: boolean; error?: string };
+  'filter-corrections': SharedCorrection[];
+  'locate-correction': { located: boolean };
+  'refresh-corrections': { refreshed: boolean };
+}
+
+export type PageResponse<T extends PageRequest> = PageResponseMap[T['type']];
+
+export type RuntimeNotification =
+  | { type: 'open-correction'; correction: SharedCorrection; serviceUrl: string }
+  | { type: 'check-updated' };
+export type RuntimeRequest = ApiRequest | RuntimeNotification;
+export type RuntimeResponse<T extends RuntimeRequest> = T extends ApiRequest ? ApiResponse<T> : void;
+
+const apiTypes = new Set<string>(['corrections', 'diagnose', 'analyze', 'withdraw', 'check-create', 'check-read', 'check-stop', 'share']);
+const pageTypes = new Set<string>(['page-content', 'diagnosis-selection', 'check-state', 'stop-check', 'start-check', 'filter-corrections', 'locate-correction', 'refresh-corrections']);
+
+function messageType(value: unknown): string | undefined {
+  return typeof value === 'object' && value !== null && 'type' in value && typeof value.type === 'string'
+    ? value.type : undefined;
+}
+
+// These guards route internal messages; request fields are checked by the API.
+export function isApiRequest(value: unknown): value is ApiRequest {
+  const type = messageType(value);
+  return type !== undefined && apiTypes.has(type);
+}
+
+export function isPageRequest(value: unknown): value is PageRequest {
+  const type = messageType(value);
+  return type !== undefined && pageTypes.has(type);
+}
+
+export function isRuntimeRequest(value: unknown): value is RuntimeRequest {
+  const type = messageType(value);
+  return isApiRequest(value) || type === 'open-correction' || type === 'check-updated';
 }
