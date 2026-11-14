@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from .analysis import router as analysis_router
+from .api import router as analysis_router
 from .checks import router as checks_router
 from .corrections import create_router as corrections_router, initialize_database
 

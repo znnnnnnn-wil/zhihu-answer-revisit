@@ -3,6 +3,9 @@
 import re
 from urllib.parse import urlsplit
 
+from pydantic import BaseModel, HttpUrl, field_validator
+
+
 def content_key(url: str) -> str | None:
     try:
         parts = urlsplit(url.strip())
@@ -28,3 +31,14 @@ def content_key(url: str) -> str | None:
             return f"answer:{answer[1]}"
 
     return None
+
+
+class ZhihuSource(BaseModel):
+    sourceUrl: HttpUrl
+
+    @field_validator("sourceUrl")
+    @classmethod
+    def check_source(cls, value: HttpUrl) -> HttpUrl:
+        if content_key(str(value)) is None:
+            raise ValueError("请提供知乎专栏文章或具体回答的链接。")
+        return value
