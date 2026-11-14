@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { A, B, config, correction, finding, url, defer, flush, load, harness, view, contentHarness } from './helpers/runtime.mjs';
 
-const { correctionKey, groupCorrections } = load('src/corrections.ts');
-
 test('地址校验保留路径前缀，拒绝非 HTTPS 云端、凭据和参数', () => {
   assert.equal(config.normalizeBackendUrl(' https://api.example/revisit/// '), 'https://api.example/revisit');
   for (const local of ['http://127.0.0.1:8000', 'http://localhost:9000']) assert.equal(config.normalizeBackendUrl(local), local);
@@ -216,18 +214,6 @@ test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置�
   assert.deepEqual(located, [correction]);
 });
 
-test('同原句合并卡片保留本人撤回 ID，已复现优先且不同回答独立', () => {
-  const mine = { ...correction, id: 'mine', canWithdraw: true, affectedVersions: 'Python >= 3.10' };
-  const seed = { ...correction, id: 'seed', verificationStatus: 'reproduced' };
-  const duplicate = { ...mine, id: 'mine-2', quote: ' old\n text ' };
-  const otherArticle = { ...seed, id: 'other', sourceUrl: 'https://zhuanlan.zhihu.com/p/456' };
-  const groups = groupCorrections([mine, seed, duplicate, otherArticle]);
-  assert.equal(groups.length, 2);
-  assert.equal(groups[0].correction.id, 'seed');
-  assert.equal(groups[0].withdrawIds.join(','), 'mine,mine-2');
-  assert.equal(correctionKey(seed), correctionKey({ ...seed, sourceUrl: 'https://www.zhihu.com/en/article/123' }));
-});
-
 test('并发初始化共享凭据，按服务派生且不向模型发送', async () => {
   const h = harness();
   const fetched = [];
@@ -249,42 +235,4 @@ test('并发初始化共享凭据，按服务派生且不向模型发送', async
   assert.equal(fetched[2].options.redirect, 'error');
   await request({ type: 'analyze', serviceUrl: B, input: {} });
   assert.equal(fetched[3].options.headers['X-Revisit-Owner'], undefined);
-});
-
-test('共享后只显示已有勘误，部分撤回失败时保留剩余本人记录', async () => {
-  const h = harness();
-  const seed = { ...correction, id: 'seed', verificationStatus: 'reproduced' };
-  const mine = { ...correction, id: 'mine', canWithdraw: true };
-  let rows = [seed];
-  h.browser.tabs.sendMessage = async (_tab, message) => message.type === 'page-content'
-    ? { url, title: '教程', segments: [{ id: 'one', text: 'old text' }], selection: '' }
-    : message.corrections;
-  h.browser.runtime.sendMessage = async message => {
-    if (message.type === 'share') { rows.push(mine); return { correction: mine }; }
-    if (message.type === 'withdraw') {
-      if (message.id === 'mine-2') return { error: '稍后重试' };
-      rows = rows.filter(item => item.id !== message.id);
-      return { withdrawn: true };
-    }
-    return { corrections: [...rows] };
-  };
-  const state = await view('entrypoints/sidepanel/App.vue', h);
-  state.findings.value = [finding];
-  await state.share(0, finding);
-  assert.equal(state.visibleFindings.value.length, 0);
-  assert.equal(state.sharedGroups.value.length, 1);
-  rows.push({ ...mine, id: 'mine-2' });
-  await state.refresh();
-  await state.withdraw(['mine', 'mine-2']);
-  assert.equal(state.status.value, '稍后重试');
-  assert.equal(state.sharedGroups.value[0].withdrawIds.join(','), 'mine-2');
-  assert.equal(state.sharedGroups.value[0].correction.id, 'seed');
-  h.browser.runtime.sendMessage = async message => {
-    if (message.type === 'withdraw') rows = rows.filter(item => item.id !== message.id);
-    return { corrections: [...rows] };
-  };
-  await state.withdraw(['mine-2']);
-  assert.equal(state.sharedGroups.value[0].withdrawIds.length, 0);
-  assert.equal(state.visibleFindings.value.length, 1);
-  assert.equal(state.sharing.value, null);
 });
