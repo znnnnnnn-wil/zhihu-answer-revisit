@@ -12,6 +12,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field, HttpUrl
 
 from .analysis import router as analysis_router
+from .checks import router as checks_router
 
 
 class Correction(BaseModel):
@@ -160,6 +161,7 @@ def create_app(database_path: Path) -> FastAPI:
 
     app = FastAPI(title="知乎教程勘误", lifespan=lifespan)
     app.include_router(analysis_router)
+    app.include_router(checks_router)
 
     @app.get("/api/corrections", response_model_exclude_none=True)
     def list_corrections(response: Response, url: str = Query(min_length=1, max_length=4096),
