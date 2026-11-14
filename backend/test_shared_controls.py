@@ -6,7 +6,8 @@ import unittest
 
 from fastapi.testclient import TestClient
 
-from backend.main import SEED, create_app, initialize_database
+from backend.main import create_app
+from backend.corrections import SEED, initialize_database
 
 
 OWNER_A, OWNER_B = "a" * 32, "b" * 128
