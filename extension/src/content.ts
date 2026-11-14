@@ -145,16 +145,20 @@ export function readDiagnosisSelection(root: Document = document): string {
   const quote = selection.toString();
   if (!quote.trim() || quote.length > 6000) return '';
   const range = selection.getRangeAt(0);
-  function selectionBlock(node: Node) {
+  function allowedEndpoint(node: Node) {
     const element = node.nodeType === 1 ? node as Element : node.parentElement;
-    return element && !element.closest(excludedSelector) ? element.closest(blockSelector) : null;
+    return element && !element.closest(excludedSelector);
   }
-
-  const block = selectionBlock(range.startContainer);
-  if (!block || block !== selectionBlock(range.endContainer)
-    || !contentBlocks(root, source).some(candidate => candidate === block)) return '';
-  const boundaries = block.querySelectorAll(`${excludedSelector}, ${blockSelector}`);
-  return Array.from(boundaries).some(node => range.intersectsNode(node)) ? '' : quote;
+  if (!allowedEndpoint(range.startContainer) || !allowedEndpoint(range.endContainer)) return '';
+  const scope = contentScopes(root, source).find(body => {
+    const bounds = root.createRange();
+    bounds.selectNodeContents(body);
+    return range.compareBoundaryPoints(Range.START_TO_START, bounds) >= 0
+      && range.compareBoundaryPoints(Range.END_TO_END, bounds) <= 0;
+  });
+  if (!scope) return '';
+  const boundaries = scope.querySelectorAll(`${excludedSelector}, ${answerSelector}`);
+  return Array.from(boundaries).some(node => !node.matches(markerSelector) && range.intersectsNode(node)) ? '' : quote;
 }
 
 export function readContentBlocks(root: Document = document): string[] {
