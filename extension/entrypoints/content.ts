@@ -1,6 +1,7 @@
 import { browser } from 'wxt/browser';
 import { findCorrectionTarget, locateCorrection, readContentBlocks, renderCorrections } from '../src/content';
 import { isZhihuContent } from '../src/protocol';
+import { groupCorrections } from '../src/corrections';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
 import type { Finding, PageContent, PageRequest, SharedCorrection } from '../src/protocol';
 import '../src/markers.css';
@@ -57,9 +58,7 @@ export default defineContentScript({
     let renderTimer: number | undefined;
 
     function render() {
-      const additional = findings.filter(finding => !shared.some(item => item.quote === finding.quote
-        && item.affectedVersions === finding.affectedVersions));
-      renderCorrections([...shared, ...additional], correction => {
+      renderCorrections(groupCorrections([...shared, ...findings]).map(group => group.correction), correction => {
         void browser.runtime.sendMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
       });
     }

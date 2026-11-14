@@ -31,6 +31,7 @@ export interface AnalysisResult {
 export type SharedCorrection = Correction & {
   verificationStatus?: 'reader-confirmed' | 'reproduced';
   verifiedEnvironment?: string;
+  canWithdraw?: boolean;
 };
 
 export interface SelectedCorrection {
@@ -51,6 +52,7 @@ export interface AnalysisRequest {
 export type ApiRequest =
   | { type: 'corrections'; url: string }
   | { type: 'analyze'; serviceUrl: string; input: AnalysisRequest }
+  | { type: 'withdraw'; serviceUrl: string; id: string }
   | { type: 'share'; serviceUrl: string; correction: Omit<SharedCorrection, 'id' | 'verificationStatus'> };
 
 export type PageRequest =
