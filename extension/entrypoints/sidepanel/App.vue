@@ -54,8 +54,13 @@ async function useSelectedText() {
   const run = ++diagnosisRun;
   const selected = await browser.tabs.sendMessage(tabId, { type: 'diagnosis-selection', url }).catch(() => null);
   if (run !== diagnosisRun) return;
+  pageNeedsReload.value = !selected;
   if (!selected?.quote) {
-    diagnosisStatus.value = '请在知乎正文里选中同一段中的文字或代码，再点「读取选中原文」。';
+    diagnosisQuote.value = '';
+    diagnosis.value = null;
+    diagnosisStatus.value = selected
+      ? '请在知乎正文中选中文字或代码，可连续选择多个段落和代码块，最多 6000 字。'
+      : '暂时无法读取选区，请刷新知乎文章后重新选择。';
     return;
   }
   if (diagnosisQuote.value !== selected.quote) {
@@ -63,7 +68,7 @@ async function useSelectedText() {
     errorReport.value = '';
     diagnosis.value = null;
   }
-  diagnosisStatus.value = '';
+  diagnosisStatus.value = `已读取 ${selected.quote.length} 字，请粘贴报错后点击「诊断这一步」。`;
 }
 
 async function diagnose() {
