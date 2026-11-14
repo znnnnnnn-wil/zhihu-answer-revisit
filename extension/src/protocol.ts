@@ -74,6 +74,7 @@ export interface CheckState extends AnalysisResult {
   message: string;
   checked: number;
   total: number;
+  omittedCharacters?: number;
 }
 
 export type ApiRequest =

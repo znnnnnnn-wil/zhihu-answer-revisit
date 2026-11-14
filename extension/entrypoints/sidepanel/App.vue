@@ -31,6 +31,7 @@ const sharedGroups = computed(() => groupCorrections(shared.value));
 const sharedFindings = computed(() => new Set(findings.value.flatMap((item, index) => ownedIds(item).length ? [index] : [])));
 const visibleFindings = computed(() => findings.value.map((item, index) => ({ item, index }))
   .filter(({ index }) => !sharedFindings.value.has(index)));
+const pageLabel = computed(() => page.value && /\/answer\//.test(new URL(page.value.url).pathname) ? '当前知乎回答' : '当前知乎文章');
 const serviceUrl = ref(DEFAULT_BACKEND_URL);
 let refreshNumber = 0;
 let activeAnalysis = 0;
@@ -59,8 +60,8 @@ async function useSelectedText() {
     diagnosisQuote.value = '';
     diagnosis.value = null;
     diagnosisStatus.value = selected
-      ? '请在知乎正文中选中文字或代码，可连续选择多个段落和代码块，最多 6000 字。'
-      : '暂时无法读取选区，请刷新知乎文章后重新选择。';
+      ? '没读到选中的内容。请回到知乎正文重新选择一小段文字或代码。'
+      : '请刷新知乎页面，然后重新选择原文。';
     return;
   }
   if (diagnosisQuote.value !== selected.quote) {
@@ -68,7 +69,7 @@ async function useSelectedText() {
     errorReport.value = '';
     diagnosis.value = null;
   }
-  diagnosisStatus.value = `已读取 ${selected.quote.length} 字，请粘贴报错后点击「诊断这一步」。`;
+  diagnosisStatus.value = '';
 }
 
 async function diagnose() {
@@ -83,7 +84,7 @@ async function diagnose() {
   const run = ++diagnosisRun;
   diagnosing.value = true;
   diagnosis.value = null;
-  diagnosisStatus.value = '正在分析这段原文和报错…';
+  diagnosisStatus.value = '正在分析报错…';
   try {
     const result = await browser.runtime.sendMessage({ type: 'diagnose', serviceUrl: serviceUrl.value, input: {
       sourceUrl, quote, errorReport: error, targetEnvironment: environment.value.trim() || undefined,
@@ -168,7 +169,22 @@ async function readCheck() {
   const state = snapshot.state as CheckState | undefined;
   findings.value = state?.findings ?? [];
   busy.value = state?.phase === 'classifying' || state?.phase === 'checking';
-  checkStatus.value = state?.message ?? '';
+  checkStatus.value = describeCheck(state);
+}
+
+function describeCheck(state?: CheckState): string {
+  if (!state) return '';
+  switch (state.phase) {
+    case 'classifying': return '正在判断这篇内容是否为教程…';
+    case 'checking': return '正在核对教程里的版本变化…';
+    case 'skipped': return '这篇内容未识别为教程，你可以手动检查。';
+    case 'stopped': return state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。';
+    case 'failed': return state.message || '检查未完成，请重试。';
+    case 'completed': {
+      const outcome = state.findings.length ? `有 ${state.findings.length} 处内容可能需要更新。` : '暂未找到需要更新的证据。';
+      return state.omittedCharacters ? `${outcome}本次只检查了部分正文。` : outcome;
+    }
+  }
 }
 
 const onCheckUpdated: Parameters<typeof browser.runtime.onMessage.addListener>[0] = (message, sender) => {
@@ -419,14 +435,17 @@ onUnmounted(() => {
   </header>
   <main>
     <template v-if="page">
-      <p class="page-title">{{ page.title }}</p>
-      <button class="primary check" type="button" :disabled="busy || sharing !== null" @click="analyze">检查这篇教程</button>
+      <div class="page-title">
+        <span class="field-label">{{ pageLabel }}</span>
+        <p v-if="page.title">{{ page.title }}</p>
+      </div>
       <button v-if="busy" class="check" type="button" @click="stopAnalysis">停止检查</button>
+      <button v-else class="primary check" type="button" :disabled="sharing !== null" @click="analyze">检查版本变化</button>
       <div v-if="pageNeedsReload" class="notice" role="status">
-        <p>插件暂时无法读取这篇知乎文章。刷新文章后可继续检查。</p>
+        <p>请刷新知乎页面，重新读取正文。</p>
         <button class="reload" type="button" :disabled="reloadingPage" @click="reloadPage">刷新文章</button>
       </div>
-      <p v-if="connection" class="notice">{{ connection }}</p>
+      <p v-if="connection && connection !== checkStatus && connection !== status" class="notice">{{ connection }}</p>
       <p v-if="checkStatus" class="notice" role="status">{{ checkStatus }}</p>
       <p v-if="status" class="notice" role="status">{{ status }}</p>
 
@@ -434,17 +453,19 @@ onUnmounted(() => {
         <div class="row"><strong>{{ selectedCorrection.summary }}</strong><button type="button" class="link" @click="selectedCorrection = null">关闭</button></div>
         <p v-if="locationError" class="notice" role="status">{{ locationError }}</p>
         <blockquote>{{ selectedCorrection.quote }}</blockquote>
-        <p class="versions">{{ selectedCorrection.affectedVersions }}</p>
+        <p class="versions">受影响版本 · {{ selectedCorrection.affectedVersions }}</p>
+        <p class="field-label">修改建议</p>
         <pre>{{ selectedCorrection.suggestion }}</pre>
         <p v-if="selectedCorrection.verificationStatus" class="verification">{{ selectedCorrection.verificationStatus === 'reproduced' ? '已复现' : '读者确认有效' }}<template v-if="selectedCorrection.verifiedEnvironment"> · {{ selectedCorrection.verifiedEnvironment }}</template></p>
-        <a v-if="safeLink(selectedCorrection.evidenceUrl)" :href="safeLink(selectedCorrection.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看依据 ↗</a>
+        <a v-if="safeLink(selectedCorrection.evidenceUrl)" :href="safeLink(selectedCorrection.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看参考来源 ↗</a>
       </article>
 
       <details>
         <summary>我遇到了报错</summary>
-        <p class="diagnosis-hint">在知乎正文选中出错的文字或代码。</p>
+        <p v-if="!diagnosisQuote && !diagnosisStatus" class="diagnosis-hint">先在知乎正文选中出错的文字或代码。</p>
         <button type="button" :disabled="diagnosing" @click="useSelectedText">读取选中原文</button>
         <template v-if="diagnosisQuote">
+          <p class="field-label quote-label">选中的原文</p>
           <blockquote aria-label="选中的原文">{{ diagnosisQuote }}</blockquote>
           <label>报错信息<textarea v-model="errorReport" :disabled="diagnosing" maxlength="2000" rows="3" placeholder="粘贴运行时看到的报错"></textarea></label>
           <button type="button" :disabled="diagnosing" @click="diagnose">{{ diagnosing ? '正在诊断…' : '诊断这一步' }}</button>
@@ -459,20 +480,21 @@ onUnmounted(() => {
         </div>
       </details>
       <details>
-        <summary>补充环境和版本依据（选填）</summary>
+        <summary>补充运行环境或参考资料（选填）</summary>
         <label>运行环境<input v-model="environment" maxlength="500" placeholder="例如 Python 3.10.11"></label>
-        <label>官方依据链接<input v-model="sourceUrl" maxlength="500" placeholder="https://…"></label>
-        <label>相关文档原文<textarea v-model="sourceExcerpt" maxlength="3000" rows="3"></textarea></label>
+        <label>参考文档链接<input v-model="sourceUrl" maxlength="500" placeholder="https://…"></label>
+        <label>文档中的相关内容<textarea v-model="sourceExcerpt" maxlength="3000" rows="3"></textarea></label>
       </details>
 
       <section v-if="visibleFindings.length">
-        <h2>本次检查</h2>
+        <h2>版本提醒</h2>
         <article v-for="{ item, index } in visibleFindings" :key="item.segmentId + ':' + index" class="card">
           <strong>{{ item.summary }}</strong>
           <blockquote>{{ item.quote }}</blockquote>
-          <p class="versions">{{ item.affectedVersions }}</p>
+          <p class="versions">受影响版本 · {{ item.affectedVersions }}</p>
+          <p class="field-label">修改建议</p>
           <pre>{{ item.suggestion }}</pre>
-          <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看依据 ↗</a>
+          <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看参考来源 ↗</a>
           <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
         </article>
       </section>
@@ -502,6 +524,9 @@ h1 { font-size: 18px; }
 h2 { font-size: 14px; margin: 19px 0 9px; }
 main { padding: 16px 18px 24px; }
 .page-title { margin-bottom: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.field-label { color: #4d6080; font-size: 12px; font-weight: 500; }
+.page-title p { margin-top: 3px; }
+.quote-label { margin-top: 8px; }
 button, input, textarea { font: inherit; }
 button { padding: 7px 11px; border: 1px solid #dce5f1; border-radius: 7px; color: #234f91; background: white; cursor: pointer; }
 button:hover { background: #e9f2ff; }

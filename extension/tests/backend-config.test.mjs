@@ -189,6 +189,28 @@ test('全文检查结果继续显示，报错诊断使用已捕获的选区并�
   assert.equal(panel.findings.value[0].quote, finding.quote);
 });
 
+test('侧栏概括检查结果并提示未覆盖的正文', async () => {
+  const h = harness();
+  const originalSend = h.browser.tabs.sendMessage;
+  let state = {
+    phase: 'completed', findings: [finding], checked: 86, total: 86,
+    message: '已检查 86 段。已结合官方站点检索摘要和可用迁移依据核对。当前片段和来源未形成可核查的勘误建议。',
+  };
+  h.browser.tabs.sendMessage = (tabId, message) => message.type === 'check-state'
+    ? Promise.resolve({ url, serviceUrl: A, state }) : originalSend(tabId, message);
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  assert.equal(panel.pageLabel.value, '当前知乎文章');
+  assert.equal(panel.checkStatus.value, '有 1 处内容可能需要更新。');
+
+  state = { ...state, findings: [], omittedCharacters: 100 };
+  await panel.readCheck();
+  assert.equal(panel.checkStatus.value, '暂未找到需要更新的证据。本次只检查了部分正文。');
+
+  state = { ...state, phase: 'failed', message: '模型服务额度或请求频率受限，请稍后重试。' };
+  await panel.readCheck();
+  assert.equal(panel.checkStatus.value, state.message);
+});
+
 test('切换服务会清除已经读取的选区并忽略迟到的报错诊断', async () => {
   const h = harness();
   const pending = defer();
