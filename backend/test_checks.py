@@ -1,13 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
-from fastapi import FastAPI
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend import checks
+from backend import checks, llm
+from backend.main import create_app
 from backend.analysis import AnalysisResponse, Finding
 
 
@@ -25,17 +29,15 @@ class CheckTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        with checks._lock:
-            checks._jobs.clear()
-            checks._pending.clear()
-        stack.enter_context(patch.dict(checks.llm.os.environ, {
+        stack.enter_context(patch.dict(llm.os.environ, {
             "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture", "ZHIHU_LLM_MODEL": "fixture"}))
-        self.classify = stack.enter_context(patch.object(checks.llm, "complete_json", return_value={"isTutorial": True}))
+        self.classify = stack.enter_context(patch.object(llm, "complete_json", return_value={"isTutorial": True}))
         self.analyze = stack.enter_context(patch.object(checks, "analyze_segments", return_value=AnalysisResponse(message="覆盖说明")))
-        stack.enter_context(patch.object(checks._executor, "submit", side_effect=lambda fn, *args: fn(*args)))
-        app = FastAPI()
-        app.include_router(checks.router)
-        self.client = stack.enter_context(TestClient(app))
+        self.directory = stack.enter_context(tempfile.TemporaryDirectory())
+        self.app = create_app(Path(self.directory) / "checks.sqlite3")
+        self.client = stack.enter_context(TestClient(self.app))
+        self.manager = self.app.state.check_manager
+        stack.enter_context(patch.object(self.manager._executor, "submit", side_effect=lambda fn, *args: fn(*args)))
 
     def start(self, data, owner=None):
         headers = {"X-Revisit-Owner": owner} if owner else {}
@@ -95,7 +97,7 @@ class CheckTests(unittest.TestCase):
             release.wait(2)
             return {"isTutorial": True}
         self.classify.side_effect = classify
-        with ThreadPoolExecutor(max_workers=2) as executor, patch.object(checks, "_executor", executor):
+        with ThreadPoolExecutor(max_workers=2) as executor, patch.object(self.manager, "_executor", executor):
             try:
                 first = self.start(payload())
                 self.assertTrue(entered.wait(2))
@@ -114,7 +116,7 @@ class CheckTests(unittest.TestCase):
             release.wait(2)
             return AnalysisResponse(findings=[finding("24")])
         self.analyze.side_effect = analyze
-        with ThreadPoolExecutor(max_workers=2) as executor, patch.object(checks, "_executor", executor):
+        with ThreadPoolExecutor(max_workers=2) as executor, patch.object(self.manager, "_executor", executor):
             try:
                 state = self.start(payload(49, automatic=False))
                 self.assertTrue(entered.wait(2))
@@ -136,10 +138,10 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/checks/unknown").status_code, 404)
 
     def test_expiry_capacity_and_failed_retry(self):
-        with patch.object(checks, "_ttl", -1):
+        with patch.object(self.manager, "_ttl", -1):
             state = self.start(payload())
             self.assertEqual(self.client.get("/api/checks/" + state["id"]).status_code, 404)
-        with patch.object(checks, "_capacity", 1):
+        with patch.object(self.manager, "_capacity", 1):
             first = self.start(payload())
             self.assertNotEqual(first["id"], self.start(payload(text="next"))["id"])
         self.classify.side_effect = ValueError("fixture secret must stay private")
@@ -149,11 +151,84 @@ class CheckTests(unittest.TestCase):
         self.assertNotEqual(failed["id"], self.start(payload(text="retry"))["id"])
 
     def test_running_capacity_stays_bounded_after_stop(self):
-        with patch.object(checks, "_capacity", 1), patch.object(checks._executor, "submit"):
+        with patch.object(self.manager, "_capacity", 1), patch.object(self.manager._executor, "submit"):
             state = self.start(payload())
             self.client.delete("/api/checks/" + state["id"])
             response = self.client.post("/api/checks", json=payload(text="different"))
             self.assertEqual(response.status_code, 429)
+
+
+    def test_classifier_reports_same_safe_provider_errors_as_analysis(self):
+        for code, message in ((401, "模型鉴权失败"), (429, "请求频率受限")):
+            with self.subTest(code=code):
+                self.classify.side_effect = HTTPError("https://model.test", code, "fixture secret", None, None)
+                state = self.start(payload(title=str(code)))
+                self.assertEqual(state["phase"], "failed")
+                self.assertIn(message, state["message"])
+                self.assertNotIn("fixture secret", state["message"])
+        self.analyze.assert_not_called()
+
+
+class CheckLifecycleTests(unittest.TestCase):
+    def test_app_instances_and_restarted_lifespan_have_independent_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first_app = create_app(Path(directory) / "first.sqlite3")
+            second_app = create_app(Path(directory) / "second.sqlite3")
+            self.assertFalse(hasattr(first_app.state, "check_manager"))
+            with TestClient(first_app) as first, TestClient(second_app) as second:
+                first_manager = first_app.state.check_manager
+                second_manager = second_app.state.check_manager
+                self.assertIsNot(first_manager, second_manager)
+                with patch.object(first_manager._executor, "submit"), patch.object(second_manager._executor, "submit"):
+                    first_state = first.post("/api/checks", json=payload()).json()
+                    second_state = second.post("/api/checks", json=payload()).json()
+                    self.assertNotEqual(first_state["id"], second_state["id"])
+                    self.assertEqual(second.get("/api/checks/" + first_state["id"]).status_code, 404)
+                    self.assertEqual(second.delete("/api/checks/" + first_state["id"]).status_code, 404)
+                    self.assertEqual(first.get("/api/checks/" + first_state["id"]).status_code, 200)
+            for manager in (first_manager, second_manager):
+                with self.assertRaises(RuntimeError):
+                    manager._executor.submit(lambda: None)
+            with TestClient(first_app) as restarted:
+                self.assertIsNot(first_app.state.check_manager, first_manager)
+                self.assertEqual(restarted.get("/api/checks/" + first_state["id"]).status_code, 404)
+
+    def test_close_stops_running_jobs_cancels_queue_and_releases_executor(self):
+        manager = checks.CheckManager(max_workers=1)
+        entered, release, closing = Event(), Event(), Event()
+        def classify(request):
+            entered.set()
+            release.wait(2)
+            return True
+        original_shutdown = manager._executor.shutdown
+        def shutdown(**kwargs):
+            closing.set()
+            return original_shutdown(**kwargs)
+        with patch.object(checks, "_is_tutorial", side_effect=classify) as classifier, \
+             patch.object(checks, "analyze_segments") as analyze, \
+             patch.object(manager._executor, "shutdown", side_effect=shutdown) as close_pool:
+            with ThreadPoolExecutor(max_workers=1) as closer:
+                try:
+                    running = manager.start(checks.CheckRequest(**payload()))
+                    self.assertTrue(entered.wait(2))
+                    queued = manager.start(checks.CheckRequest(**payload(title="queued")))
+                    closed = closer.submit(manager.close)
+                    self.assertTrue(closing.wait(2))
+                    self.assertEqual(manager.get(running.id).phase, "stopped")
+                    self.assertEqual(manager.get(queued.id).phase, "stopped")
+                    with self.assertRaises(HTTPException) as error:
+                        manager.start(checks.CheckRequest(**payload(title="late")))
+                    self.assertEqual(error.exception.status_code, 503)
+                finally:
+                    release.set()
+                closed.result(timeout=2)
+            manager.close()
+            close_pool.assert_called_once_with(wait=True, cancel_futures=True)
+            self.assertEqual(classifier.call_count, 1)
+            analyze.assert_not_called()
+            self.assertFalse(manager._pending)
+        with self.assertRaises(RuntimeError):
+            manager._executor.submit(lambda: None)
 
 
 if __name__ == "__main__":

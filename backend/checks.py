@@ -1,20 +1,22 @@
+"""整篇检查 API 与应用实例内的后台任务管理。"""
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from threading import RLock
 from time import monotonic
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from fastapi import APIRouter, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from . import llm
 from .analysis import AnalysisRequest, Finding, Segment, analyze_segments
-from .source import ZhihuSource
 from .evidence import Evidence
+from .source import ZhihuSource
 
 
 class CheckRequest(ZhihuSource):
@@ -61,21 +63,7 @@ class Job:
     created: float
 
 
-router = APIRouter(prefix="/api/checks")
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="article-check")
-_lock = RLock()
-_jobs: dict[str, Job] = {}
-_pending: set[str] = set()
-_finished = {"completed", "skipped", "failed", "stopped"}
-_ttl = 30 * 60
-_capacity = 32
-
-
-def _prune():
-    now = monotonic()
-    for identity, job in list(_jobs.items()):
-        if now - job.created >= _ttl:
-            del _jobs[identity]
+FINISHED = {"completed", "skipped", "failed", "stopped"}
 
 
 def _key(request: CheckRequest, owner: str | None) -> str:
@@ -83,16 +71,6 @@ def _key(request: CheckRequest, owner: str | None) -> str:
     parts = urlsplit(str(request.sourceUrl))
     payload["sourceUrl"] = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
     return sha256(json.dumps([owner, payload], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
-def _update(identity: str, **changes) -> bool:
-    with _lock:
-        job = _jobs.get(identity)
-        if job is None or job.state.phase in _finished:
-            return False
-        for name, value in changes.items():
-            setattr(job.state, name, value)
-        return True
 
 
 def _batches(segments: list[Segment]):
@@ -122,93 +100,159 @@ def _is_tutorial(request: CheckRequest) -> bool:
     ).isTutorial
 
 
-def _run(identity: str, request: CheckRequest):
-    try:
-        if not _update(identity):
-            return
-        if request.automatic:
-            tutorial = _is_tutorial(request)
-            if not _update(identity):
+class CheckManager:
+    """单个应用实例的内存任务与线程池；由应用 lifespan 创建和关闭。"""
+
+    def __init__(self, max_workers: int = 2, ttl: float = 30 * 60, capacity: int = 32):
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="article-check")
+        self._lock = RLock()
+        self._jobs: dict[str, Job] = {}
+        self._pending: set[str] = set()
+        self._ttl = ttl
+        self._capacity = capacity
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
                 return
-            if not tutorial:
-                _update(identity, phase="skipped", message="这篇文章未识别为操作教程，已跳过自动检查。仍可手动检查。")
+            self._closed = True
+            for job in self._jobs.values():
+                if job.state.phase not in FINISHED:
+                    job.state.phase = "stopped"
+                    job.state.message = "服务正在关闭，检查已停止，保留已完成的结果。"
+        # 先停止状态更新，再取消尚未执行的任务，等待已发出的请求释放线程。
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
+            self._pending.clear()
+
+    def _prune(self) -> None:
+        now = monotonic()
+        for identity, job in list(self._jobs.items()):
+            if now - job.created >= self._ttl:
+                del self._jobs[identity]
+
+    def _update(self, identity: str, **changes) -> bool:
+        with self._lock:
+            job = self._jobs.get(identity)
+            if job is None or job.state.phase in FINISHED:
+                return False
+            for name, value in changes.items():
+                setattr(job.state, name, value)
+            return True
+
+    def _get(self, identity: str) -> Job:
+        self._prune()
+        job = self._jobs.get(identity)
+        if job is None:
+            raise HTTPException(404, "检查记录已过期或服务已重启，请重新检查。")
+        return job
+
+    def start(self, request: CheckRequest, owner: str | None = None) -> CheckState:
+        key = _key(request, owner)
+        with self._lock:
+            if self._closed:
+                raise HTTPException(503, "检查服务正在关闭，请稍后重试。")
+            self._prune()
+            if request.automatic:
+                for job in self._jobs.values():
+                    if job.key == key and job.state.phase not in {"failed", "stopped"}:
+                        return job.state.model_copy(deep=True)
+            if len(self._jobs) >= self._capacity:
+                for identity, job in list(self._jobs.items()):
+                    if job.state.phase in FINISHED:
+                        del self._jobs[identity]
+                        if len(self._jobs) < self._capacity:
+                            break
+            if len(self._jobs) >= self._capacity or len(self._pending) >= self._capacity:
+                raise HTTPException(429, "当前检查任务较多，请稍后重试。")
+            state = CheckState(id=uuid4().hex, phase="classifying" if request.automatic else "checking",
+                               message="正在判断文章是否为教程…" if request.automatic else "正在准备检查…", total=len(request.segments))
+            self._jobs[state.id] = Job(state, request, key, monotonic())
+            self._pending.add(state.id)
+            try:
+                self._executor.submit(self._run, state.id, request)
+            except RuntimeError:
+                self._pending.discard(state.id)
+                del self._jobs[state.id]
+                raise HTTPException(503, "检查服务正在关闭，请稍后重试。") from None
+            return state.model_copy(deep=True)
+
+    def get(self, identity: str) -> CheckState:
+        with self._lock:
+            return self._get(identity).state.model_copy(deep=True)
+
+    def stop(self, identity: str) -> CheckState:
+        with self._lock:
+            job = self._get(identity)
+            if job.state.phase not in FINISHED:
+                job.state.phase = "stopped"
+                job.state.message = "已停止检查，保留已完成的结果。已发出的模型请求可能仍会完成。"
+            return job.state.model_copy(deep=True)
+
+    def _run(self, identity: str, request: CheckRequest):
+        try:
+            if not self._update(identity):
                 return
-        context = request.model_dump(exclude={"title", "automatic", "omittedCharacters", "segments"})
-        findings, seen, notes, checked = [], set(), [], 0
-        for batch in _batches(request.segments):
-            if not _update(identity, phase="checking", message=f"正在检查第 {checked + 1}–{checked + len(batch)} 段，共 {len(request.segments)} 段…"):
-                return
-            result = analyze_segments(AnalysisRequest(**context, segments=batch))
-            if result.message and result.message not in notes:
-                notes.append(result.message)
-            for finding in result.findings:
-                key = (finding.segmentId, finding.quote)
-                if key not in seen:
-                    seen.add(key)
-                    findings.append(finding)
-            checked += len(batch)
-            if not _update(identity, checked=checked, findings=list(findings)):
-                return
-        omitted = f"另有 {request.omittedCharacters} 字符超出文章上限，尚未检查。" if request.omittedCharacters else ""
-        message = f"已检查 {checked} 段，找到 {len(findings)} 处有依据的版本提示。{omitted} " + " ".join(notes)
-        _update(identity, phase="completed", message=message.strip())
-    except HTTPException as error:
-        _update(identity, phase="failed", message=str(error.detail))
-    except Exception:
-        _update(identity, phase="failed", message="检查未完成，模型服务暂时不可用或返回了无效结果，请重试。")
-    finally:
-        with _lock:
-            _pending.discard(identity)
+            if request.automatic:
+                tutorial = _is_tutorial(request)
+                if not self._update(identity):
+                    return
+                if not tutorial:
+                    self._update(identity, phase="skipped", message="这篇文章未识别为操作教程，已跳过自动检查。仍可手动检查。")
+                    return
+            context = request.model_dump(exclude={"title", "automatic", "omittedCharacters", "segments"})
+            findings, seen, notes, checked = [], set(), [], 0
+            for batch in _batches(request.segments):
+                if not self._update(identity, phase="checking", message=f"正在检查第 {checked + 1}–{checked + len(batch)} 段，共 {len(request.segments)} 段…"):
+                    return
+                result = analyze_segments(AnalysisRequest(**context, segments=batch))
+                if result.message and result.message not in notes:
+                    notes.append(result.message)
+                for finding in result.findings:
+                    key = (finding.segmentId, finding.quote)
+                    if key not in seen:
+                        seen.add(key)
+                        findings.append(finding)
+                checked += len(batch)
+                if not self._update(identity, checked=checked, findings=list(findings)):
+                    return
+            omitted = f"另有 {request.omittedCharacters} 字符超出文章上限，尚未检查。" if request.omittedCharacters else ""
+            message = f"已检查 {checked} 段，找到 {len(findings)} 处有依据的版本提示。{omitted} " + " ".join(notes)
+            self._update(identity, phase="completed", message=message.strip())
+        except HTTPException as error:
+            self._update(identity, phase="failed", message=str(error.detail))
+        except Exception:
+            self._update(identity, phase="failed", message="检查未完成，模型服务暂时不可用或返回了无效结果，请重试。")
+        finally:
+            with self._lock:
+                self._pending.discard(identity)
 
 
-def _get(identity: str) -> Job:
-    _prune()
-    job = _jobs.get(identity)
-    if job is None:
-        raise HTTPException(404, "检查记录已过期或服务已重启，请重新检查。")
-    return job
+router = APIRouter(prefix="/api/checks")
+
+
+def get_manager(request: Request) -> CheckManager:
+    return request.app.state.check_manager
+
+
+Manager = Annotated[CheckManager, Depends(get_manager)]
 
 
 @router.post("", response_model=CheckState)
-def start_check(request: CheckRequest, response: Response,
+def start_check(request: CheckRequest, response: Response, manager: Manager,
                 owner: str | None = Header(default=None, alias="X-Revisit-Owner", min_length=32, max_length=128)) -> CheckState:
     response.headers["Cache-Control"] = "no-store"
-    key = _key(request, owner)
-    with _lock:
-        _prune()
-        if request.automatic:
-            for job in _jobs.values():
-                if job.key == key and job.state.phase not in {"failed", "stopped"}:
-                    return job.state.model_copy(deep=True)
-        if len(_jobs) >= _capacity:
-            for identity, job in list(_jobs.items()):
-                if job.state.phase in _finished:
-                    del _jobs[identity]
-                    if len(_jobs) < _capacity:
-                        break
-        if len(_jobs) >= _capacity or len(_pending) >= _capacity:
-            raise HTTPException(429, "当前检查任务较多，请稍后重试。")
-        state = CheckState(id=uuid4().hex, phase="classifying" if request.automatic else "checking",
-                           message="正在判断文章是否为教程…" if request.automatic else "正在准备检查…", total=len(request.segments))
-        _jobs[state.id] = Job(state, request, key, monotonic())
-        _pending.add(state.id)
-        _executor.submit(_run, state.id, request)
-        return state.model_copy(deep=True)
+    return manager.start(request, owner)
 
 
 @router.get("/{identity}", response_model=CheckState)
-def get_check(identity: str, response: Response) -> CheckState:
+def get_check(identity: str, response: Response, manager: Manager) -> CheckState:
     response.headers["Cache-Control"] = "no-store"
-    with _lock:
-        return _get(identity).state.model_copy(deep=True)
+    return manager.get(identity)
 
 
 @router.delete("/{identity}", response_model=CheckState)
-def stop_check(identity: str, response: Response) -> CheckState:
+def stop_check(identity: str, response: Response, manager: Manager) -> CheckState:
     response.headers["Cache-Control"] = "no-store"
-    with _lock:
-        job = _get(identity)
-        if job.state.phase not in _finished:
-            job.state.phase = "stopped"
-            job.state.message = "已停止检查，保留已完成的结果。已发出的模型请求可能仍会完成。"
-        return job.state.model_copy(deep=True)
+    return manager.stop(identity)
