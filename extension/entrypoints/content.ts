@@ -2,12 +2,13 @@ import { browser } from 'wxt/browser';
 import { findCorrectionTarget, locateCorrection, readContentBlocks, renderCorrections } from '../src/content';
 import { isZhihuContent } from '../src/protocol';
 import { groupCorrections } from '../src/corrections';
-import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
-import type { Finding, PageContent, PageRequest, SharedCorrection } from '../src/protocol';
+import { createCheckRunner } from '../src/check-runner';
+import { AUTO_CHECK_KEY, BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
+import type { PageContent, PageRequest, SharedCorrection } from '../src/protocol';
 import '../src/markers.css';
 
-function extractPage(url: string): PageContent {
-  const selectionText = window.getSelection()?.toString().trim().slice(0, 6000) ?? '';
+function extractPage(url: string, prioritizeSelection = true): PageContent {
+  const selectionText = prioritizeSelection ? window.getSelection()?.toString().trim().slice(0, 6000) ?? '' : '';
   const blocks = readContentBlocks();
   const normalizedSelection = selectionText.replace(/\s+/g, ' ');
   const selectedIndex = normalizedSelection
@@ -21,7 +22,7 @@ function extractPage(url: string): PageContent {
   const ordered = selectedBlock ? [selectedBlock, ...blocks.filter((_text, index) => index !== selectedIndex)] : blocks;
   for (const block of ordered) {
     let offset = 0;
-    while (offset < block.length && remaining > 0) {
+    while (offset < block.length && remaining > 0 && segments.length < 1000) {
       let end = Math.min(offset + 6000, offset + remaining, block.length);
       if (end < block.length) {
         const naturalEnd = Math.max(block.lastIndexOf('\n', end), block.lastIndexOf(' ', end));
@@ -34,7 +35,7 @@ function extractPage(url: string): PageContent {
       includedCharacters += consumed;
       offset = end;
     }
-    if (remaining <= 0) break;
+    if (remaining <= 0 || segments.length >= 1000) break;
   }
   return {
     url, title: document.querySelector('h1')?.textContent?.trim() || document.title,
@@ -54,8 +55,37 @@ export default defineContentScript({
     let findings: SharedCorrection[] = [];
     let generation = 0;
     let serviceGeneration = 0;
+    let autoEnabled = false;
+    let automaticRun = false;
     let serviceUrl = DEFAULT_BACKEND_URL;
     let renderTimer: number | undefined;
+    let automaticTimer: number | undefined;
+    let disposed = false;
+    const checks = createCheckRunner(state => {
+      if (disposed) return;
+      findings = (state?.findings ?? []).map((finding, index) => ({
+        ...finding, id: 'preview-' + index, sourceUrl: location.href,
+      }));
+      render();
+      void browser.runtime.sendMessage({ type: 'check-updated' }).catch(() => {});
+    });
+
+    function scheduleAutomaticCheck(bodyChanged = false) {
+      if (disposed || !autoEnabled || checks.state() || !serviceUrl || !isZhihuContent(location.href)) return;
+      if (automaticTimer !== undefined && !bodyChanged) return;
+      clearTimeout(automaticTimer);
+      const url = location.href;
+      const backend = serviceGeneration;
+      automaticTimer = window.setTimeout(() => {
+        automaticTimer = undefined;
+        if (disposed || !autoEnabled || checks.state() || url !== location.href || backend !== serviceGeneration) return;
+        const page = extractPage(url, false);
+        if (!page.segments.length) return;
+        automaticRun = true;
+        void checks.start({ sourceUrl: page.url, title: page.title.slice(0, 500), segments: page.segments,
+          automatic: true, omittedCharacters: page.omittedCharacters }, serviceUrl);
+      }, 1200);
+    }
 
     function render() {
       renderCorrections(groupCorrections([...shared, ...findings]).map(group => group.correction), correction => {
@@ -80,10 +110,15 @@ export default defineContentScript({
     function updateUrl() {
       if (pageUrl === location.href) return;
       pageUrl = location.href;
+      automaticRun = false;
+      checks.reset();
+      clearTimeout(automaticTimer);
+      automaticTimer = undefined;
       shared = [];
       findings = [];
       render();
       void refresh();
+      scheduleAutomaticCheck();
     }
 
     const observer = new MutationObserver(records => {
@@ -91,6 +126,11 @@ export default defineContentScript({
       const relevant = records.some(record => record.type === 'characterData'
         || [...record.addedNodes, ...record.removedNodes].some(node =>
           !(node instanceof HTMLElement && node.matches('[data-zhihu-revisit-marker]'))));
+      const bodyChanged = records.some(record => {
+        const element = record.target.nodeType === 1 ? record.target as Element : record.target.parentElement;
+        return element?.closest('.RichText, article, [itemprop="articleBody"]');
+      });
+      if (relevant) scheduleAutomaticCheck(bodyChanged);
       if (!relevant || (!shared.length && !findings.length)) return;
       clearTimeout(renderTimer);
       renderTimer = window.setTimeout(render, 150);
@@ -98,8 +138,11 @@ export default defineContentScript({
     observer.observe(document.body, { subtree: true, childList: true, characterData: true });
     ctx.addEventListener(window, 'wxt:locationchange', updateUrl);
     ctx.onInvalidated(() => {
+      disposed = true;
       observer.disconnect();
       clearTimeout(renderTimer);
+      clearTimeout(automaticTimer);
+      checks.reset();
       renderCorrections([], () => {});
     });
 
@@ -109,20 +152,30 @@ export default defineContentScript({
       if (message.type === 'page-content') {
         respond(isZhihuContent(location.href) ? extractPage(location.href) : null);
       }
+      if (message.type === 'check-state') respond({ url: location.href, serviceUrl, state: checks.state(), run: checks.run() });
+      if (message.type === 'stop-check') {
+        const current = message.url === location.href && message.serviceUrl === serviceUrl && message.run === checks.run();
+        if (current) checks.stop();
+        respond({ stopped: current });
+      }
+      if (message.type === 'start-check') {
+        if (message.url !== location.href || message.serviceUrl !== serviceUrl) { respond({ started: false }); return; }
+        const page = extractPage(location.href);
+        if (!page.segments.length) { respond({ started: false, error: '暂未读取到正文。请展开回答后重试。' }); return; }
+        const quote = page.selection.replace(/\s+/g, ' ');
+        const matching = quote ? page.segments.filter(segment => segment.text.replace(/\s+/g, ' ').includes(quote)) : [];
+        automaticRun = false;
+        void checks.start({ sourceUrl: page.url, title: page.title.slice(0, 500), automatic: false,
+          segments: message.context.errorReport && matching.length ? matching : page.segments,
+          omittedCharacters: page.omittedCharacters, ...message.context }, serviceUrl);
+        respond({ started: true });
+      }
       if (message.type === 'filter-corrections') {
         respond(message.corrections.filter(correction => findCorrectionTarget(correction)));
       }
       if (message.type === 'locate-correction') {
         const current = message.url === location.href && message.serviceUrl === serviceUrl;
         respond({ located: current && locateCorrection(message.correction) });
-      }
-      if (message.type === 'show-findings') {
-        if (message.url !== location.href || message.serviceUrl !== serviceUrl) { respond({ applied: false }); return; }
-        findings = message.findings.map((finding: Finding, index: number) => ({
-          ...finding, id: 'preview-' + index, sourceUrl: message.url,
-        }));
-        render();
-        respond({ applied: true });
       }
       if (message.type === 'refresh-corrections') {
         void refresh().then(() => respond({ refreshed: true }));
@@ -134,17 +187,29 @@ export default defineContentScript({
     async function reloadService() {
       const request = ++serviceGeneration;
       generation++;
+      checks.reset();
+      automaticRun = false;
+      clearTimeout(automaticTimer);
+      automaticTimer = undefined;
       serviceUrl = '';
       shared = [];
       findings = [];
       render();
-      const stored = await browser.storage.local.get(BACKEND_URL_KEY);
+      const stored = await browser.storage.local.get([BACKEND_URL_KEY, AUTO_CHECK_KEY]);
       if (request !== serviceGeneration) return;
+      autoEnabled = stored[AUTO_CHECK_KEY] !== false;
       serviceUrl = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
       await refresh();
+      scheduleAutomaticCheck();
     }
     const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
-      if (area === 'local' && changes[BACKEND_URL_KEY]) void reloadService().catch(console.warn);
+      if (area !== 'local') return;
+      if (changes[BACKEND_URL_KEY]) void reloadService().catch(console.warn);
+      if (changes[AUTO_CHECK_KEY]) {
+        autoEnabled = changes[AUTO_CHECK_KEY].newValue !== false;
+        if (autoEnabled) scheduleAutomaticCheck();
+        else if (automaticRun) checks.stop();
+      }
     };
     browser.storage.onChanged.addListener(onStorageChanged);
     ctx.onInvalidated(() => { generation++; serviceGeneration++; browser.storage.onChanged.removeListener(onStorageChanged); });

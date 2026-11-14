@@ -4,7 +4,7 @@ import { browser } from 'wxt/browser';
 import { isZhihuContent } from '../../src/protocol';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../../src/backend-config';
 import { correctionKey, groupCorrections } from '../../src/corrections';
-import type { AnalysisResult, Finding, PageContent, SelectedCorrection, SharedCorrection } from '../../src/protocol';
+import type { CheckState, Finding, PageContent, SelectedCorrection, SharedCorrection } from '../../src/protocol';
 
 const page = ref<PageContent | null>(null);
 const activeTabId = ref<number>();
@@ -17,6 +17,7 @@ const environment = ref('');
 const sourceUrl = ref('');
 const sourceExcerpt = ref('');
 const status = ref('');
+const checkStatus = ref('');
 const connection = ref('');
 const pageNeedsReload = ref(false);
 const reloadingPage = ref(false);
@@ -30,6 +31,7 @@ const serviceUrl = ref(DEFAULT_BACKEND_URL);
 let refreshNumber = 0;
 let activeAnalysis = 0;
 let locationRequest = 0;
+let checkRead = 0;
 
 function ownedIds(finding: Finding): string[] {
   if (!page.value) return [];
@@ -68,11 +70,41 @@ async function selectSharedCorrection(correction: SharedCorrection) {
   }
 }
 
-function stopAnalysis() {
+async function stopAnalysis() {
+  const tabId = activeTabId.value;
+  const url = page.value?.url;
+  const backend = serviceUrl.value;
+  if (tabId === undefined || !url) return;
   activeAnalysis++;
-  busy.value = false;
-  status.value = '已停止检查，保留已完成的结果。';
+  const snapshot = await browser.tabs.sendMessage(tabId, { type: 'check-state' }).catch(() => null);
+  if (activeTabId.value !== tabId || page.value?.url !== url || serviceUrl.value !== backend) return;
+  if (snapshot?.url === url && snapshot.serviceUrl === backend) {
+    await browser.tabs.sendMessage(tabId, { type: 'stop-check', url, serviceUrl: backend, run: snapshot.run }).catch(() => {});
+    await readCheck();
+  } else {
+    busy.value = false;
+    pageNeedsReload.value = true;
+  }
 }
+
+async function readCheck() {
+  const run = ++checkRead;
+  const tabId = activeTabId.value;
+  const url = page.value?.url;
+  const backend = serviceUrl.value;
+  if (tabId === undefined || !url) return;
+  const snapshot = await browser.tabs.sendMessage(tabId, { type: 'check-state' }).catch(() => null);
+  if (run !== checkRead || activeTabId.value !== tabId || page.value?.url !== url || serviceUrl.value !== backend
+    || snapshot?.url !== url || snapshot.serviceUrl !== backend) return;
+  const state = snapshot.state as CheckState | undefined;
+  findings.value = state?.findings ?? [];
+  busy.value = state?.phase === 'classifying' || state?.phase === 'checking';
+  checkStatus.value = state?.message ?? '';
+}
+
+const onCheckUpdated: Parameters<typeof browser.runtime.onMessage.addListener>[0] = (message, sender) => {
+  if (message.type === 'check-updated' && sender.tab?.id === activeTabId.value) void readCheck();
+};
 
 async function reloadPage() {
   const tabId = activeTabId.value;
@@ -100,6 +132,7 @@ async function loadSelected(tabId: number, url: string, run: number) {
 
 async function refresh() {
   const run = ++refreshNumber;
+  checkRead++;
   const stored = await browser.storage.local.get(BACKEND_URL_KEY);
   if (run !== refreshNumber) return;
   serviceUrl.value = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
@@ -112,6 +145,7 @@ async function refresh() {
     findings.value = [];
     selectedCorrection.value = null;
     connection.value = '';
+    checkStatus.value = '';
     pageNeedsReload.value = false;
     activeAnalysis++;
     busy.value = false;
@@ -134,6 +168,7 @@ async function refresh() {
     sourceUrl.value = '';
     sourceExcerpt.value = '';
     status.value = '';
+    checkStatus.value = '';
   }
   page.value = current;
   activeTabId.value = tabId;
@@ -141,8 +176,12 @@ async function refresh() {
   if (!extracted) {
     shared.value = [];
     connection.value = '';
+    findings.value = [];
+    checkStatus.value = '';
+    busy.value = false;
     return;
   }
+  void readCheck();
   const result = await browser.runtime.sendMessage({ type: 'corrections', url: current.url });
   if (run !== refreshNumber) return;
   try {
@@ -177,70 +216,23 @@ async function analyze(withError: boolean) {
   busy.value = true;
   findings.value = [];
   selectedCorrection.value = null;
-  status.value = withError ? '正在结合原文和报错分析…' : '正在核对当前教程的版本变化…';
-  try {
-    const latest = await browser.tabs.sendMessage(tabId, { type: 'page-content' }).catch(() => null) as PageContent | null;
-    if (run !== activeAnalysis) return;
-    if (!latest) {
-      pageNeedsReload.value = true;
-      status.value = '';
-      return;
-    }
-    if (latest.url !== current.url) return;
-    pageNeedsReload.value = false;
-    const quote = latest.selection.replace(/\s+/g, ' ');
-    const matching = quote ? latest.segments.filter(segment => segment.text.replace(/\s+/g, ' ').includes(quote)) : [];
-    const segments = withError && matching.length ? matching : latest.segments;
-    if (!segments.length) {
-      status.value = '暂未读取到正文。请展开回答或刷新页面后再试。';
-      return;
-    }
-    const batches: PageContent['segments'][] = [];
-    let batch: PageContent['segments'] = [];
-    let batchCharacters = 0;
-    for (const segment of segments) {
-      if (batch.length >= 24 || batchCharacters + segment.text.length > 16000) {
-        batches.push(batch);
-        batch = [];
-        batchCharacters = 0;
-      }
-      batch.push(segment);
-      batchCharacters += segment.text.length;
-    }
-    if (batch.length) batches.push(batch);
-    const context = {
+  status.value = '';
+  const result = await browser.tabs.sendMessage(tabId, {
+    type: 'start-check', url: current.url, serviceUrl: backend, context: {
       ...(withError ? { errorReport: errorReport.value.trim() } : {}),
       ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
       ...(sourceExcerpt.value.trim() ? { evidence: [{ url: sourceUrl.value.trim(), excerpt: sourceExcerpt.value.trim() }] } : {}),
-    };
-    await browser.tabs.sendMessage(tabId, { type: 'show-findings', serviceUrl: backend, url: latest.url, findings: [] });
-    const coverageNotes = new Set<string>();
-    let checked = 0;
-    for (const segmentsBatch of batches) {
-      if (run !== activeAnalysis) return;
-      status.value = `正在检查第 ${checked + 1}–${checked + segmentsBatch.length} 段，共 ${segments.length} 段…`;
-      const result: (AnalysisResult & { error?: string }) = await browser.runtime.sendMessage({
-        type: 'analyze', serviceUrl: backend, input: { sourceUrl: latest.url, segments: segmentsBatch, ...context },
-      });
-      if (run !== activeAnalysis) return;
-      if (result.error) {
-        status.value = `已检查 ${checked}/${segments.length} 段。${result.error}`;
-        return;
-      }
-      checked += segmentsBatch.length;
-      const existing = new Set(findings.value.map(item => item.segmentId + ':' + item.quote));
-      findings.value = [...findings.value, ...result.findings.filter(item => !existing.has(item.segmentId + ':' + item.quote))];
-      if (result.message) coverageNotes.add(result.message);
-      await browser.tabs.sendMessage(tabId, { type: 'show-findings', serviceUrl: backend, url: latest.url, findings: findings.value });
-    }
-    if (run !== activeAnalysis) return;
-    const omitted = latest.omittedCharacters ? `另有 ${latest.omittedCharacters} 字符超出单次文章上限，尚未检查。` : '';
-    status.value = `已检查 ${checked} 段，找到 ${findings.value.length} 处有依据的版本提示。${omitted} ${[...coverageNotes].join(' ')}`.trim();
-  } catch {
-    if (run === activeAnalysis) status.value = '检查未完成，请重试。';
-  } finally {
-    if (run === activeAnalysis) busy.value = false;
+    },
+  }).catch(() => null);
+  if (run !== activeAnalysis) return;
+  if (!result?.started) {
+    pageNeedsReload.value = !result;
+    status.value = result?.error ?? (result ? '文章或服务已切换，请重试。' : '');
+    busy.value = false;
+    return;
   }
+  pageNeedsReload.value = false;
+  await readCheck();
 }
 
 async function share(index: number, finding: Finding) {
@@ -317,6 +309,7 @@ const onStorageChanged: Parameters<typeof browser.storage.onChanged.addListener>
     busy.value = false;
     sharing.value = null;
     findings.value = [];
+    checkStatus.value = '';
     shared.value = [];
     selectedCorrection.value = null;
     status.value = '服务地址已切换，请重新检查教程。';
@@ -337,6 +330,7 @@ watch(selectedCorrection, correction => {
 });
 
 onMounted(() => {
+  browser.runtime.onMessage.addListener(onCheckUpdated);
   browser.tabs.onUpdated.addListener(onTabUpdated);
   browser.tabs.onActivated.addListener(onTabActivated);
   browser.storage.onChanged.addListener(onStorageChanged);
@@ -344,6 +338,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  browser.runtime.onMessage.removeListener(onCheckUpdated);
   browser.tabs.onUpdated.removeListener(onTabUpdated);
   browser.tabs.onActivated.removeListener(onTabActivated);
   browser.storage.onChanged.removeListener(onStorageChanged);
@@ -366,6 +361,7 @@ onUnmounted(() => {
         <button class="reload" type="button" :disabled="reloadingPage" @click="reloadPage">刷新文章</button>
       </div>
       <p v-if="connection" class="notice">{{ connection }}</p>
+      <p v-if="checkStatus" class="notice" role="status">{{ checkStatus }}</p>
       <p v-if="status" class="notice" role="status">{{ status }}</p>
 
       <article v-if="selectedCorrection" class="card selected">

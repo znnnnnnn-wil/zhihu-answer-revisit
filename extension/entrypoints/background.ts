@@ -13,15 +13,20 @@ function ownerToken() {
 }
 
 async function callApi(message: ApiRequest) {
-  const endpoint = message.type === 'corrections'
-    ? '/api/corrections?' + new URLSearchParams({ url: message.url })
-    : message.type === 'analyze' ? '/api/analyze'
-      : message.type === 'withdraw' ? '/api/corrections/' + encodeURIComponent(message.id) : '/api/corrections';
-  const options: RequestInit = message.type === 'corrections' ? {} : {
-    method: message.type === 'withdraw' ? 'DELETE' : 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: message.type === 'withdraw' ? undefined : JSON.stringify(message.type === 'analyze' ? message.input : message.correction),
-  };
+  let endpoint = '/api/corrections';
+  let method = 'GET';
+  let body: unknown;
+  switch (message.type) {
+    case 'corrections': endpoint += '?' + new URLSearchParams({ url: message.url }); break;
+    case 'analyze': endpoint = '/api/analyze'; method = 'POST'; body = message.input; break;
+    case 'share': method = 'POST'; body = message.correction; break;
+    case 'withdraw': endpoint += '/' + encodeURIComponent(message.id); method = 'DELETE'; break;
+    case 'check-create': endpoint = '/api/checks'; method = 'POST'; body = message.input; break;
+    case 'check-read': endpoint = '/api/checks/' + encodeURIComponent(message.id); break;
+    case 'check-stop': endpoint = '/api/checks/' + encodeURIComponent(message.id); method = 'DELETE'; break;
+  }
+  const options: RequestInit = { method, headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body) };
   try {
     const stored = await browser.storage.local.get(BACKEND_URL_KEY);
     const baseUrl = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
@@ -31,7 +36,7 @@ async function callApi(message: ApiRequest) {
     if (!await browser.permissions.contains({ origins: [backendPermission(baseUrl)] })) {
       return { error: '缺少服务站点的访问权限，请在服务设置中重新保存地址。' };
     }
-    if (message.type !== 'analyze') {
+    if (['corrections', 'share', 'withdraw', 'check-create'].includes(message.type)) {
       const bytes = new TextEncoder().encode(await ownerToken() + '\n' + baseUrl);
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       const owner = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
@@ -54,7 +59,7 @@ export default defineBackground(() => {
   browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.warn);
   browser.runtime.onMessage.addListener((message, sender, respond) => {
     const request = message as ApiRequest;
-    if (['corrections', 'analyze', 'share', 'withdraw'].includes(request.type)) {
+    if (['corrections', 'analyze', 'share', 'withdraw', 'check-create', 'check-read', 'check-stop'].includes(request.type)) {
       void callApi(request).then(respond);
       return true;
     }
