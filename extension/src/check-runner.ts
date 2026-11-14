@@ -32,7 +32,7 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
       const result = await browser.runtime.sendMessage({ type: 'check-read', serviceUrl: service, id });
       if (run !== generation) return;
       if (result.error) throw new Error(result.error);
-      publish(result);
+      publish({ ...result, omittedCharacters: current?.omittedCharacters });
       if (running()) timer = setTimeout(() => { void poll(id, run); }, 1500);
     } catch (error) {
       if (run === generation && current) publish({ ...current, phase: 'failed',
@@ -45,6 +45,7 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
     service = serviceUrl;
     publish({ id: '', phase: input.automatic ? 'classifying' : 'checking', findings: [],
       checked: 0, total: input.segments.length,
+      omittedCharacters: input.omittedCharacters,
       message: input.automatic ? '正在判断这篇文章是否为教程…' : '正在开始检查…' });
     try {
       const result = await browser.runtime.sendMessage({ type: 'check-create', serviceUrl, input });
@@ -55,7 +56,7 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
         return;
       }
       if (result.error) throw new Error(result.error);
-      publish(result);
+      publish({ ...result, omittedCharacters: input.omittedCharacters });
       if (running()) timer = setTimeout(() => { void poll(result.id, run); }, 1500);
     } catch (error) {
       if (run === generation && current) publish({ ...current, phase: 'failed',
