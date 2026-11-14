@@ -5,17 +5,23 @@ import os
 from pathlib import Path
 
 from fastapi import FastAPI
+from starlette.concurrency import run_in_threadpool
 
 from .api import router as analysis_router
-from .checks import router as checks_router
+from .checks import CheckManager, router as checks_router
 from .corrections import create_router as corrections_router, initialize_database
 
 
 def create_app(database_path: Path) -> FastAPI:
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(app: FastAPI):
         initialize_database(database_path)
-        yield
+        manager = CheckManager()
+        app.state.check_manager = manager
+        try:
+            yield
+        finally:
+            await run_in_threadpool(manager.close)
 
     app = FastAPI(title="知乎教程勘误", lifespan=lifespan)
     app.include_router(analysis_router)
