@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { browser } from 'wxt/browser';
+import { safeLink } from '../../src/sidepanel/safe-link';
+import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
 import { correctionKey, groupCorrections } from '../../src/corrections';
-import type { DiagnosisResult, Finding, SelectedCorrection, SharedCorrection } from '../../src/protocol';
+import type { Finding, SelectedCorrection, SharedCorrection } from '../../src/protocol';
 
 const session = usePageSession();
 const { page, activeTabId, serviceUrl, findings, status, checkStatus, pageNeedsReload, reloadingPage,
@@ -11,14 +13,10 @@ const { page, activeTabId, serviceUrl, findings, status, checkStatus, pageNeedsR
 const shared = ref<SharedCorrection[]>([]);
 const selectedCorrection = ref<SharedCorrection | null>(null);
 const locationError = ref('');
-const diagnosisQuote = ref('');
-const errorReport = ref('');
-const diagnosis = ref<DiagnosisResult | null>(null);
-const diagnosisStatus = ref('');
-const diagnosing = ref(false);
-const environment = ref('');
-const sourceUrl = ref('');
-const sourceExcerpt = ref('');
+const {
+  diagnosisQuote, errorReport, diagnosis, diagnosisStatus, diagnosing, environment, sourceUrl, sourceExcerpt,
+  useSelectedText, diagnose,
+} = useDiagnosis(session);
 const connection = ref('');
 const sharing = ref<number | null>(null);
 const sharedGroups = computed(() => groupCorrections(shared.value));
@@ -26,96 +24,10 @@ const sharedFindings = computed(() => new Set(findings.value.flatMap((item, inde
 const visibleFindings = computed(() => findings.value.map((item, index) => ({ item, index }))
   .filter(({ index }) => !sharedFindings.value.has(index)));
 let locationRequest = 0;
-let diagnosisRun = 0;
-
-function resetDiagnosis() {
-  diagnosisRun++;
-  diagnosisQuote.value = '';
-  errorReport.value = '';
-  diagnosis.value = null;
-  diagnosisStatus.value = '';
-  diagnosing.value = false;
-  environment.value = '';
-  sourceUrl.value = '';
-  sourceExcerpt.value = '';
-}
-
-async function useSelectedText() {
-  const tabId = activeTabId.value;
-  const url = page.value?.url;
-  if (tabId === undefined || !url || diagnosing.value) return;
-  const run = ++diagnosisRun;
-  const selected = await browser.tabs.sendMessage(tabId, { type: 'diagnosis-selection', url }).catch(() => null);
-  if (run !== diagnosisRun) return;
-  pageNeedsReload.value = !selected;
-  if (!selected?.quote) {
-    diagnosisQuote.value = '';
-    diagnosis.value = null;
-    diagnosisStatus.value = selected
-      ? '没读到选中的内容。请回到知乎正文重新选择一小段文字或代码。'
-      : '请刷新知乎页面，然后重新选择原文。';
-    return;
-  }
-  if (diagnosisQuote.value !== selected.quote) {
-    diagnosisQuote.value = selected.quote;
-    errorReport.value = '';
-    diagnosis.value = null;
-  }
-  diagnosisStatus.value = '';
-}
-
-async function diagnose() {
-  const articleUrl = page.value?.url;
-  const quote = diagnosisQuote.value;
-  if (!articleUrl || !quote || diagnosing.value) return;
-  const error = errorReport.value.trim();
-  if (!error) {
-    diagnosisStatus.value = '请先粘贴遇到的报错。';
-    return;
-  }
-  const referenceUrl = sourceUrl.value.trim();
-  if (referenceUrl && !safeLink(referenceUrl)) {
-    diagnosisStatus.value = '参考文档链接需要以 http:// 或 https:// 开头，也可以留空。';
-    return;
-  }
-  const run = ++diagnosisRun;
-  diagnosing.value = true;
-  diagnosis.value = null;
-  diagnosisStatus.value = '正在分析报错…';
-  try {
-    const result = await browser.runtime.sendMessage({ type: 'diagnose', serviceUrl: serviceUrl.value, input: {
-      sourceUrl: articleUrl, quote, errorReport: error,
-      ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
-      ...(referenceUrl ? { referenceUrl } : {}),
-      ...(sourceExcerpt.value.trim() ? { referenceExcerpt: sourceExcerpt.value.trim() } : {}),
-    } }) as (DiagnosisResult & { error?: string }) | undefined;
-    if (run !== diagnosisRun) return;
-    if (result?.error || !result?.cause || !result.fix) {
-      diagnosisStatus.value = result?.error || '没有收到诊断结果，请重试。';
-      return;
-    }
-    diagnosis.value = result;
-    diagnosisStatus.value = '';
-  } catch {
-    if (run === diagnosisRun) diagnosisStatus.value = '诊断请求未完成，请检查服务连接后重试。';
-  } finally {
-    if (run === diagnosisRun) diagnosing.value = false;
-  }
-}
-
 function ownedIds(finding: Finding): string[] {
   if (!page.value) return [];
   const key = correctionKey({ sourceUrl: page.value.url, quote: finding.quote });
   return sharedGroups.value.find(group => correctionKey(group.correction) === key)?.withdrawIds ?? [];
-}
-
-function safeLink(value: string) {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function showCorrection(correction: SharedCorrection) {
@@ -226,7 +138,6 @@ watch(selectedCorrection, correction => {
 });
 
 session.onReset(() => {
-  resetDiagnosis();
   shared.value = [];
   selectedCorrection.value = null;
   connection.value = '';
