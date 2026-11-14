@@ -1,5 +1,5 @@
 import { browser } from 'wxt/browser';
-import { findCorrectionTarget, readContentBlocks, renderCorrections } from '../src/content';
+import { findCorrectionTarget, locateCorrection, readContentBlocks, renderCorrections } from '../src/content';
 import { isZhihuContent } from '../src/protocol';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
 import type { Finding, PageContent, PageRequest, SharedCorrection } from '../src/protocol';
@@ -98,7 +98,11 @@ export default defineContentScript({
     });
     observer.observe(document.body, { subtree: true, childList: true, characterData: true });
     ctx.addEventListener(window, 'wxt:locationchange', updateUrl);
-    ctx.onInvalidated(() => { observer.disconnect(); clearTimeout(renderTimer); });
+    ctx.onInvalidated(() => {
+      observer.disconnect();
+      clearTimeout(renderTimer);
+      renderCorrections([], () => {});
+    });
 
     const listener: Parameters<typeof browser.runtime.onMessage.addListener>[0] = (raw, _sender, respond) => {
       const message = raw as PageRequest;
@@ -108,6 +112,10 @@ export default defineContentScript({
       }
       if (message.type === 'filter-corrections') {
         respond(message.corrections.filter(correction => findCorrectionTarget(correction)));
+      }
+      if (message.type === 'locate-correction') {
+        const current = message.url === location.href && message.serviceUrl === serviceUrl;
+        respond({ located: current && locateCorrection(message.correction) });
       }
       if (message.type === 'show-findings') {
         if (message.url !== location.href || message.serviceUrl !== serviceUrl) { respond({ applied: false }); return; }

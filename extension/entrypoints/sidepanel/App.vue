@@ -10,6 +10,7 @@ const activeTabId = ref<number>();
 const shared = ref<SharedCorrection[]>([]);
 const findings = ref<Finding[]>([]);
 const selectedCorrection = ref<SharedCorrection | null>(null);
+const locationError = ref('');
 const errorReport = ref('');
 const environment = ref('');
 const sourceUrl = ref('');
@@ -22,6 +23,7 @@ const sharedFindings = ref(new Set<number>());
 const serviceUrl = ref(DEFAULT_BACKEND_URL);
 let refreshNumber = 0;
 let activeAnalysis = 0;
+let locationRequest = 0;
 
 function safeLink(value: string) {
   try {
@@ -33,7 +35,25 @@ function safeLink(value: string) {
 }
 
 function showCorrection(correction: SharedCorrection) {
+  locationRequest++;
+  locationError.value = '';
   selectedCorrection.value = correction;
+}
+
+async function selectSharedCorrection(correction: SharedCorrection) {
+  showCorrection(correction);
+  const run = locationRequest;
+  const tabId = activeTabId.value;
+  const url = page.value?.url;
+  const backend = serviceUrl.value;
+  if (tabId === undefined || !url) return;
+  const result = await browser.tabs.sendMessage(tabId, {
+    type: 'locate-correction', url, serviceUrl: backend, correction,
+  }).catch(() => null);
+  if (!result?.located && run === locationRequest && activeTabId.value === tabId
+    && page.value?.url === url && serviceUrl.value === backend && selectedCorrection.value?.id === correction.id) {
+    locationError.value = '暂时无法定位原文。请展开正文或刷新后重试。';
+  }
 }
 
 function stopAnalysis() {
@@ -285,6 +305,7 @@ onUnmounted(() => {
 
       <article v-if="selectedCorrection" class="card selected">
         <div class="row"><strong>{{ selectedCorrection.summary }}</strong><button type="button" class="link" @click="selectedCorrection = null">关闭</button></div>
+        <p v-if="locationError" class="notice" role="status">{{ locationError }}</p>
         <blockquote>{{ selectedCorrection.quote }}</blockquote>
         <p class="versions">{{ selectedCorrection.affectedVersions }}</p>
         <pre>{{ selectedCorrection.suggestion }}</pre>
@@ -317,7 +338,7 @@ onUnmounted(() => {
       </section>
       <section v-if="shared.length">
         <h2>已有勘误</h2>
-        <button v-for="item in shared" :key="item.id" type="button" class="card item" @click="showCorrection(item)">
+        <button v-for="item in shared" :key="item.id" type="button" class="card item" @click="selectSharedCorrection(item)">
           <strong>{{ item.summary }}</strong>
           <span>{{ item.affectedVersions }}</span>
         </button>

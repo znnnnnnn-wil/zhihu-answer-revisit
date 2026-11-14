@@ -1,3 +1,12 @@
+::highlight(zhihu-revisit-quote) {
+  background-color: #ffd263b3;
+}
+
+.zhihu-revisit-highlight-block {
+  outline: 2px solid #d5972a;
+  outline-offset: 2px;
+}
+
 .zhihu-revisit-marker {
   margin: 4px 8px;
   padding: 3px 9px;

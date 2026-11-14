@@ -147,9 +147,11 @@ test('切换时挂起的原文勘误选择不能重新出现', async () => {
 test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置同步', async () => {
   const h = harness();
   const renders = [];
+  const located = [];
   const script = load('entrypoints/content.ts', { 'wxt/browser': { browser: h.browser }, '../src/backend-config': config,
     '../src/protocol': protocol, '../src/markers.css': {}, '../src/content': {
       findCorrectionTarget: () => true, readContentBlocks: () => [], renderCorrections: rows => renders.push(rows),
+      locateCorrection: item => { located.push(item); return true; },
     } }, { defineContentScript: value => value, location: { href: url }, document: { body: {} },
     window: { setTimeout, getSelection: () => null }, clearTimeout,
     MutationObserver: class { observe() {} disconnect() {} } });
@@ -163,8 +165,12 @@ test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置�
   h.change(B);
   assert.equal(renders.at(-1).length, 0);
   assert.equal(send({ type: 'show-findings', serviceUrl: A, url, findings: [finding] }).applied, false);
+  assert.equal(send({ type: 'locate-correction', serviceUrl: A, url, correction }).located, false);
   send({ type: 'refresh-corrections' });
   stored.resolve({ backendUrl: B });
   await flush();
   assert.equal(send({ type: 'show-findings', serviceUrl: B, url, findings: [finding] }).applied, true);
+  assert.equal(send({ type: 'locate-correction', serviceUrl: B, url: url + '/other', correction }).located, false);
+  assert.equal(send({ type: 'locate-correction', serviceUrl: B, url, correction }).located, true);
+  assert.deepEqual(located, [correction]);
 });

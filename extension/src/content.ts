@@ -184,14 +184,106 @@ export function findCorrectionTarget(correction: Correction, root: Document = do
   return closest.length === 1 ? closest[0] ?? null : null;
 }
 
+// Syntax highlighting can split a single quote across many text nodes.
+function findQuoteRange(block: HTMLElement, quote: string): Range | null {
+  type TextSpan = { node: Text; start: number; end: number };
+  const root = block.ownerDocument;
+  const needle = normalizeQuote(quote);
+  let text = '';
+  let spans: TextSpan[] = [];
+  let match: Range | null = null;
+  let ambiguous = false;
+
+  function finishRun() {
+    const folded = text.replace(/\s+/g, ' ');
+    const start = folded.indexOf(needle);
+    if (start !== -1) {
+      if (match || folded.indexOf(needle, start + 1) !== -1) {
+        ambiguous = true;
+      } else {
+        let rawStart = start;
+        let rawEnd = start + needle.length - 1;
+        let removed = 0;
+        for (const whitespace of text.matchAll(/\s+/g)) {
+          const index = whitespace.index - removed;
+          const extra = whitespace[0].length - 1;
+          if (index < start) rawStart += extra;
+          if (index < start + needle.length - 1) rawEnd += extra;
+          removed += extra;
+        }
+        const first = spans.find(span => span.start <= rawStart && rawStart < span.end);
+        const last = spans.find(span => span.start <= rawEnd && rawEnd < span.end);
+        if (first && last) {
+          match = root.createRange();
+          match.setStart(first.node, rawStart - first.start);
+          match.setEnd(last.node, rawEnd - last.start + 1);
+        }
+      }
+    }
+    text = '';
+    spans = [];
+  }
+
+  function visit(node: Node) {
+    if (node.nodeType === 3) {
+      const value = (node as Text).data;
+      spans.push({ node: node as Text, start: text.length, end: text.length + value.length });
+      text += value;
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const element = node as HTMLElement;
+    if (element.matches(excludedSelector)) {
+      finishRun();
+      return;
+    }
+    if (element.tagName === 'BR') {
+      text += '\n';
+      return;
+    }
+    const boundary = element !== block && element.matches(blockSelector);
+    if (boundary) finishRun();
+    for (const child of element.childNodes) visit(child);
+    if (boundary) finishRun();
+  }
+
+  visit(block);
+  finishRun();
+  return ambiguous ? null : match;
+}
+
+export function locateCorrection(correction: Correction): boolean {
+  const target = findCorrectionTarget(correction);
+  if (!target) return false;
+  const view = target.ownerDocument.defaultView;
+  const behavior = view?.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+  const line = findQuoteRange(target, correction.quote)?.getClientRects()[0];
+  if (view && line?.height) {
+    view.scrollBy({ top: line.top - view.innerHeight / 2, behavior });
+  } else {
+    target.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
+  }
+  return true;
+}
+
 const markers = new Map<string, { button: HTMLButtonElement; target: HTMLElement }>();
+const highlightName = 'zhihu-revisit-quote';
+const fallbackClass = 'zhihu-revisit-highlight-block';
+let highlightedBlocks = new Set<HTMLElement>();
 
 export function renderCorrections(corrections: Correction[], onSelect: (item: Correction) => void): number {
   const rendered = new Set<string>();
+  const registry = globalThis.CSS?.highlights;
+  const highlight = registry && typeof Highlight === 'function' ? new Highlight() : undefined;
+  const fallbackBlocks = new Set<HTMLElement>();
   for (const correction of corrections) {
     if (rendered.has(correction.id)) continue;
     const target = findCorrectionTarget(correction);
     if (!target) continue;
+
+    const range = highlight ? findQuoteRange(target, correction.quote) : null;
+    if (highlight && range) highlight.add(range);
+    else fallbackBlocks.add(target);
 
     const existing = markers.get(correction.id);
     let button = existing?.button;
@@ -216,5 +308,12 @@ export function renderCorrections(corrections: Correction[], onSelect: (item: Co
     entry.button.remove();
     markers.delete(id);
   }
+  if (highlight?.size) registry?.set(highlightName, highlight);
+  else registry?.delete(highlightName);
+  for (const block of highlightedBlocks) {
+    if (!fallbackBlocks.has(block)) block.classList.remove(fallbackClass);
+  }
+  for (const block of fallbackBlocks) block.classList.add(fallbackClass);
+  highlightedBlocks = fallbackBlocks;
   return rendered.size;
 }
