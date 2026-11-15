@@ -122,10 +122,11 @@ class ResearchAgent:
             self._read(record, hint)
 
     def collect(self, segments: list[Segment], seeds: list[EvidenceRecord],
-                followups: list[ReviewFollowup] | None = None) -> list[EvidenceRecord]:
+                followups: list[ReviewFollowup] | None = None, *, title: str = "",
+                article_context: str = "") -> list[EvidenceRecord]:
         for seed in seeds:
             self._remember(seed)
-        hint = "\n".join(segment.text for segment in segments)[:16000]
+        hint = (title[:500] + "\n" + article_context[:6000] + "\n" + "\n".join(segment.text for segment in segments))[:16000]
         for seed in seeds:
             if not self._available():
                 return self.records
@@ -139,7 +140,8 @@ class ResearchAgent:
                 self.exhausted = True
                 break
             self.planner_count += 1
-            payload = {"segments": [item.model_dump() for item in segments],
+            payload = {"title": title[:500], "articleContext": article_context[:6000],
+                       "segments": [item.model_dump() for item in segments],
                        "evidence": [item.model_dump(mode="json") for item in self.records],
                        "trustedHosts": sorted(trusted_hosts()),
                        "followups": [item.model_dump() if hasattr(item, "model_dump") else item for item in (followups or [])],

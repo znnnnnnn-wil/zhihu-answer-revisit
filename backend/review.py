@@ -58,11 +58,12 @@ REVIEW_PROMPT = """你是独立复核员，检查旧内容的提醒能否由同�
 
 
 def review_findings(
-    findings: list[Finding], records: list[EvidenceRecord], segments: list[Segment], *, settings=None,
+    findings: list[Finding], records: list[EvidenceRecord], segments: list[Segment], *, settings=None, title="",
 ) -> ReviewDecision:
     if len(findings) < 2 or len(findings) > 80:
         return ReviewDecision()
     payload = {
+        "title": title[:500],
         "findings": [item.model_dump(mode="json") for item in findings],
         "evidence": [item.model_dump(mode="json") for item in records],
         "segments": [item.model_dump() for item in segments],
