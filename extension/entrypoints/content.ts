@@ -1,6 +1,6 @@
 import { browser } from 'wxt/browser';
 import { findCorrectionTarget, locateCorrection, readContentBlocks, readDiagnosisSelection, renderCorrections } from '../src/content';
-import { isPageRequest, isZhihuContent } from '../src/protocol';
+import { isActiveCheck, isPageRequest, isZhihuContent } from '../src/protocol';
 import { sendApiMessage, sendRuntimeMessage } from '../src/messaging';
 import { groupCorrections } from '../src/corrections';
 import { createCheckRunner } from '../src/check-runner';
@@ -63,6 +63,7 @@ export default defineContentScript({
     let renderTimer: number | undefined;
     let automaticTimer: number | undefined;
     let disposed = false;
+    let pageHidden = false;
     const checks = createCheckRunner(state => {
       if (disposed) return;
       findings = (state?.findings ?? []).map((finding, index) => ({
@@ -73,14 +74,14 @@ export default defineContentScript({
     });
 
     function scheduleAutomaticCheck(bodyChanged = false) {
-      if (disposed || !autoEnabled || checks.state() || !serviceUrl || !isZhihuContent(location.href)) return;
+      if (disposed || pageHidden || !autoEnabled || checks.state() || !serviceUrl || !isZhihuContent(location.href)) return;
       if (automaticTimer !== undefined && !bodyChanged) return;
       clearTimeout(automaticTimer);
       const url = location.href;
       const backend = serviceGeneration;
       automaticTimer = window.setTimeout(() => {
         automaticTimer = undefined;
-        if (disposed || !autoEnabled || checks.state() || url !== location.href || backend !== serviceGeneration) return;
+        if (disposed || pageHidden || !autoEnabled || checks.state() || url !== location.href || backend !== serviceGeneration) return;
         const page = extractPage(url, false);
         if (!page.segments.length) return;
         automaticRun = true;
@@ -145,6 +146,17 @@ export default defineContentScript({
     });
     observer.observe(document.body, { subtree: true, childList: true, characterData: true });
     ctx.addEventListener(window, 'wxt:locationchange', updateUrl);
+    ctx.addEventListener(window, 'pagehide', () => {
+      pageHidden = true;
+      clearTimeout(automaticTimer);
+      automaticTimer = undefined;
+      if (isActiveCheck(checks.state())) checks.reset();
+    });
+    ctx.addEventListener(window, 'pageshow', () => {
+      if (!pageHidden) return;
+      pageHidden = false;
+      scheduleAutomaticCheck();
+    });
     ctx.addEventListener(document, 'selectionchange', captureDiagnosisSelection);
     ctx.addEventListener(document, 'pointerdown', () => { diagnosisSelection = ''; }, { capture: true });
     ctx.onInvalidated(() => {

@@ -1,6 +1,6 @@
 import { browser } from 'wxt/browser';
 import type { ApiRequest } from '../src/protocol';
-import { isApiRequest, isRuntimeRequest } from '../src/protocol';
+import { isActiveCheck, isApiRequest, isRuntimeRequest } from '../src/protocol';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, backendPermission, normalizeBackendUrl } from '../src/backend-config';
 
 let ownerPromise: Promise<string> | undefined;
@@ -13,7 +13,9 @@ function ownerToken() {
   }).catch(error => { ownerPromise = undefined; throw error; });
 }
 
-async function callApi(message: ApiRequest) {
+type MessageSender = Parameters<Parameters<typeof browser.runtime.onMessage.addListener>[0]>[1];
+
+async function callApi(message: ApiRequest, sender: MessageSender) {
   let endpoint = '/api/corrections';
   let method = 'GET';
   let body: unknown;
@@ -31,15 +33,23 @@ async function callApi(message: ApiRequest) {
     body: body === undefined ? undefined : JSON.stringify(body) };
   try {
     const stored = await browser.storage.local.get(BACKEND_URL_KEY);
-    const baseUrl = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
+    let baseUrl = normalizeBackendUrl(stored[BACKEND_URL_KEY] ?? DEFAULT_BACKEND_URL);
+    const checkScope = sender.documentId ?? sender.tab?.id;
+    const checkKey = (id: string) => `check-service-${checkScope}-${id}`;
     if (message.type !== 'corrections' && message.serviceUrl !== baseUrl) {
-      return { error: '服务地址已切换，请重新检查教程后再操作。' };
+      const key = message.type === 'check-stop' && checkScope !== undefined ? checkKey(message.id) : undefined;
+      const origin = key ? (await browser.storage.session.get(key))[key] : undefined;
+      if (typeof origin !== 'string' || origin !== message.serviceUrl) {
+        return { error: '服务地址已切换，请重新检查教程后再操作。' };
+      }
+      baseUrl = origin;
     }
     if (!await browser.permissions.contains({ origins: [backendPermission(baseUrl)] })) {
       return { error: '缺少服务站点的访问权限，请在服务设置中重新保存地址。' };
     }
     if (['corrections', 'share', 'withdraw', 'check-create'].includes(message.type)) {
-      const bytes = new TextEncoder().encode(await ownerToken() + '\n' + baseUrl);
+      const ownerScope = message.type === 'check-create' && checkScope !== undefined ? `\n${checkScope}` : '';
+      const bytes = new TextEncoder().encode(await ownerToken() + '\n' + baseUrl + ownerScope);
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       const owner = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
       options.headers = { ...options.headers, 'X-Revisit-Owner': owner };
@@ -52,6 +62,13 @@ async function callApi(message: ApiRequest) {
     if (!response.ok) {
       return { error: typeof data.detail === 'string' ? data.detail : '请求参数有误，请检查输入。' };
     }
+    if (checkScope !== undefined && typeof data?.id === 'string') {
+      if (message.type === 'check-create' && isActiveCheck(data)) {
+        await browser.storage.session.set({ [checkKey(data.id)]: baseUrl }).catch(() => {});
+      } else if ((message.type === 'check-read' || message.type === 'check-stop') && !isActiveCheck(data)) {
+        await browser.storage.session.remove(checkKey(data.id)).catch(() => {});
+      }
+    }
     return data;
   } catch {
     return { error: '无法连接勘误服务，请检查服务设置中的地址与后端运行状态。' };
@@ -62,7 +79,7 @@ export default defineBackground(() => {
   browser.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.warn);
   browser.runtime.onMessage.addListener((message, sender, respond) => {
     if (isApiRequest(message)) {
-      void callApi(message).then(respond);
+      void callApi(message, sender).then(respond);
       return true;
     }
     if (isRuntimeRequest(message) && message.type === 'open-correction' && sender.tab?.id !== undefined) {
