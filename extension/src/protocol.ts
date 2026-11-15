@@ -3,6 +3,10 @@ import type { AnalysisRequest, AnalysisResult, CheckInput, CheckState, Diagnosis
 export type * from './types';
 export { isZhihuContent } from './zhihu-url';
 
+export function isActiveCheck(state: Pick<CheckState, 'phase'> | undefined): boolean {
+  return state?.phase === 'classifying' || state?.phase === 'checking';
+}
+
 export type ApiRequest =
   | { type: 'corrections'; url: string }
   | { type: 'diagnose'; serviceUrl: string; input: DiagnosisInput }

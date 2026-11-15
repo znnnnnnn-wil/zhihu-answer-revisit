@@ -46,6 +46,7 @@ test('切换文章和停止检查都会丢弃旧检查的晚到结果', async ()
   await flush();
   assert.equal(page.send({ type: 'check-state' }).state, undefined);
   assert.equal(page.renders.at(-1).length, 0);
+  assert.ok(h.calls.some(call => call.type === 'check-stop' && call.id === url && call.serviceUrl === A));
 
   await page.tick();
   await page.tick();
@@ -57,6 +58,28 @@ test('切换文章和停止检查都会丢弃旧检查的晚到结果', async ()
   assert.ok(h.calls.some(call => call.type === 'check-stop' && call.id === nextUrl));
   assert.equal(page.send({ type: 'check-state' }).state.phase, 'stopped');
   assert.equal(page.renders.at(-1).length, 0);
+});
+
+test('页面切换后取消晚到的检查任务，保留新页面检查', async () => {
+  const h = harness();
+  const oldStart = defer();
+  const nextUrl = url.replace('123', '456');
+  h.browser.runtime.sendMessage = async message => {
+    h.calls.push(message);
+    if (message.type === 'check-create') {
+      return message.input.sourceUrl === url ? oldStart.promise : { id: 'new', phase: 'checking', findings: [] };
+    }
+    return { corrections: [] };
+  };
+  const page = contentHarness(h);
+  await flush();
+  await page.tick();
+  page.navigate(nextUrl);
+  await page.tick();
+  oldStart.resolve({ id: 'old', phase: 'checking', findings: [] });
+  await flush();
+  assert.equal(page.send({ type: 'check-state' }).state.id, 'new');
+  assert.deepEqual(h.calls.filter(call => call.type === 'check-stop').map(call => call.id), ['old']);
 });
 
 test('关闭自动检查后仍可手动发起检查', async () => {
