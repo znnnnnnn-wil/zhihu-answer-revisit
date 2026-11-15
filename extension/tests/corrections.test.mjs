@@ -97,3 +97,24 @@ for (const [operation, name] of [['share', '分享'], ['withdraw', '撤回']]) {
     assert.deepEqual(Array.from(panel.shared.value, item => item.id), rows.map(item => item.id));
   });
 }
+
+test('保存共享后页面暂时无法同步，仍显示已共享', async () => {
+  const h = harness();
+  const mine = { ...correction, canWithdraw: true };
+  const sendToTab = h.browser.tabs.sendMessage;
+  h.browser.tabs.sendMessage = async (tabId, message) => {
+    if (message.type === 'refresh-corrections') throw new Error('Receiving end does not exist.');
+    return sendToTab(tabId, message);
+  };
+  h.browser.runtime.sendMessage = async message => message.type === 'share'
+    ? { correction: mine } : { corrections: [] };
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  panel.findings.value = [finding];
+
+  await panel.share(0, finding);
+
+  assert.equal(panel.status.value, '已共享这条勘误。刷新文章后可查看最新标记。');
+  assert.equal(panel.shared.value[0]?.id, mine.id);
+  assert.equal(panel.visibleFindings.value.length, 0);
+  assert.equal(panel.sharing.value, null);
+});
