@@ -4,7 +4,8 @@ import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../ba
 import { sendPageMessage } from '../messaging';
 import { isZhihuContent } from '../protocol';
 import { parseZhihuSource } from '../zhihu-url';
-import type { CheckState, Finding, PageContent } from '../protocol';
+import { findingCards } from './finding-groups';
+import type { CheckState, Finding, IssueGroup, PageContent } from '../protocol';
 
 export interface PageSnapshot {
   tabId: number;
@@ -18,15 +19,20 @@ type PageLoaded = (snapshot: PageSnapshot, isCurrent: () => boolean) => Promise<
 
 function describeCheck(state?: CheckState): string {
   if (!state) return '';
+  const reviewMessage = state.reviewMessage?.trim();
+  const withReview = (message: string) => reviewMessage ? `${message}${reviewMessage}` : message;
   switch (state.phase) {
     case 'classifying': return '正在判断这篇内容是否为教程…';
     case 'checking': return '正在核对教程里的版本变化…';
     case 'skipped': return '这篇内容未识别为教程，你可以手动检查。';
-    case 'stopped': return state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。';
+    case 'stopped': return withReview(state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。');
     case 'failed': return state.message || '检查未完成，请重试。';
     case 'completed': {
-      const outcome = state.findings.length ? `有 ${state.findings.length} 处内容可能需要更新。` : '暂未找到需要更新的证据。';
-      return state.omittedCharacters ? `${outcome}本次只检查了部分正文。` : outcome;
+      const count = findingCards(state.findings, state.groups).length;
+      const outcome = count && count < state.findings.length
+        ? `有 ${count} 个问题可能需要更新，涉及 ${state.findings.length} 处原文。`
+        : state.findings.length ? `有 ${state.findings.length} 处内容可能需要更新。` : '暂未找到需要更新的证据。';
+      return withReview(state.omittedCharacters ? `${outcome}本次只检查了部分正文。` : outcome);
     }
   }
 }
@@ -36,6 +42,7 @@ export function usePageSession(client = browser) {
   const activeTabId = ref<number>();
   const serviceUrl = ref(DEFAULT_BACKEND_URL);
   const findings = ref<Finding[]>([]);
+  const groups = ref<IssueGroup[]>([]);
   const checkId = ref('');
   const status = ref('');
   const checkStatus = ref('');
@@ -74,6 +81,7 @@ export function usePageSession(client = browser) {
     checkRead++;
     busy.value = false;
     findings.value = [];
+    groups.value = [];
     checkId.value = '';
     checkStatus.value = '';
     for (const listener of resets) listener();
@@ -88,6 +96,7 @@ export function usePageSession(client = browser) {
       || result.serviceUrl !== snapshot.serviceUrl) return;
     const state = result.state;
     findings.value = state?.findings ?? [];
+    groups.value = state?.groups ?? [];
     checkId.value = state?.id ?? '';
     busy.value = state?.phase === 'classifying' || state?.phase === 'checking';
     checkStatus.value = describeCheck(state);
@@ -121,6 +130,7 @@ export function usePageSession(client = browser) {
     pageNeedsReload.value = !extracted;
     if (!extracted) {
       findings.value = [];
+      groups.value = [];
       checkId.value = '';
       checkStatus.value = '';
       busy.value = false;
@@ -142,6 +152,7 @@ export function usePageSession(client = browser) {
     if (!snapshot) return;
     busy.value = true;
     findings.value = [];
+    groups.value = [];
     checkId.value = '';
     status.value = '';
     for (const listener of analysisStarts) listener();
@@ -224,7 +235,7 @@ export function usePageSession(client = browser) {
     analysisStarts.clear();
   });
 
-  return { page, activeTabId, serviceUrl, findings, checkId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  return { page, activeTabId, serviceUrl, findings, groups, checkId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
     refresh, readCheck, analyze, stopAnalysis, reloadPage, capture, isCurrent, isAnalysisCurrent,
     onReset(listener: () => void) { resets.add(listener); },
     onPageLoaded(listener: PageLoaded) { pageLoads.add(listener); },

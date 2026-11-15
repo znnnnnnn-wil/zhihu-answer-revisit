@@ -2,6 +2,7 @@ import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { browser } from 'wxt/browser';
 import { correctionKey, groupCorrections } from '../corrections';
 import { sendApiMessage, sendPageMessage } from '../messaging';
+import { findingCards } from './finding-groups';
 import type { Finding, SelectedCorrection, SharedCorrection } from '../protocol';
 import type { PageSession, PageSnapshot } from './use-page-session';
 
@@ -16,11 +17,12 @@ export function useCorrections(session: PageSession, client = browser) {
   const sharedFindings = computed(() => new Set(session.findings.value.flatMap((item, index) => ownedIds(item).length ? [index] : [])));
   const visibleFindings = computed(() => session.findings.value.map((item, index) => ({ item, index }))
     .filter(({ index }) => !sharedFindings.value.has(index)));
+  const visibleFindingCards = computed(() => findingCards(session.findings.value, session.groups.value, sharedFindings.value));
   let locationRequest = 0;
 
   function ownedIds(finding: Finding): string[] {
     if (!session.page.value) return [];
-    const key = correctionKey({ sourceUrl: session.page.value.url, quote: finding.quote });
+    const key = correctionKey({ ...finding, sourceUrl: session.page.value.url });
     return sharedGroups.value.find(group => correctionKey(group.correction) === key)?.withdrawIds ?? [];
   }
 
@@ -176,5 +178,5 @@ export function useCorrections(session: PageSession, client = browser) {
   onUnmounted(() => client.storage.onChanged.removeListener(onStorageChanged));
 
   return { shared, selectedCorrection, locationError, unlocatedFinding, connection, sharing, sharedGroups,
-    sharedFindings, visibleFindings, selectSharedCorrection, locateFinding, share, withdraw };
+    sharedFindings, visibleFindings, visibleFindingCards, selectSharedCorrection, locateFinding, share, withdraw };
 }

@@ -1,10 +1,13 @@
 import type { SharedCorrection } from './types';
 import { parseZhihuSource } from './zhihu-url';
 
-export function correctionKey(item: { sourceUrl: string; quote: string }): string {
+export function correctionKey(item: { sourceUrl: string; quote: string } & Partial<Pick<SharedCorrection,
+  'summary' | 'affectedVersions' | 'suggestion' | 'evidenceUrl'>>): string {
   const source = parseZhihuSource(item.sourceUrl);
   return JSON.stringify([source?.kind ?? 'unknown', source?.id ?? item.sourceUrl,
-    item.quote.normalize('NFC').replace(/\s+/g, ' ').trim()]);
+    item.quote.normalize('NFC').replace(/\s+/g, ' ').trim(),
+    ...[item.summary, item.affectedVersions, item.suggestion, item.evidenceUrl]
+      .map(value => (value ?? '').normalize('NFC').trim())]);
 }
 
 export function groupCorrections(items: SharedCorrection[]) {
