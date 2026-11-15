@@ -135,3 +135,68 @@ test('英文回答页读取唯一 RichText 正文并隔离推荐回答', { skip:
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('表格正文保留行列边界，新旧勘误均可定位并高亮', { skip: !browser }, () => {
+  const contentModule = browserModule('src/content.ts');
+  const prefix = join(tmpdir(), 'zhihu-table-');
+  const directory = mkdtempSync(prefix);
+  try {
+    const fixture = join(directory, 'table.html');
+    writeFileSync(fixture, `<!doctype html><meta charset="utf-8">
+      <article class="Post-RichText"><p>Before the table.</p>
+        <table id="steps"><thead><tr><th>Time step</th><th>blank</th><th>A</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>1</td><td><span>0.1</span></td><td><p>0.6</p></td>
+            </tr>
+            <tr><td>2</td><td></td><td>0.4</td></tr>
+          </tbody>
+        </table>
+        <table id="legacy"><tr><td>old</td><td>row</td></tr><tr><td>two</td><td>cells</td></tr></table>
+        <p>After the table.</p></article>
+      <pre id="result"></pre><script>
+      const exports = ${contentModule};
+      Object.defineProperty(document, 'URL', { value: 'https://zhuanlan.zhihu.com/p/123' });
+      const base = { sourceUrl: document.URL, summary: 'Version updated' };
+      const current = { ...base, id: 'current', quote: 'blank\\tA\\n1\\t0.1\\t0.6' };
+      const legacy = { ...base, id: 'legacy', quote: 'oldrowtwocells' };
+      const blocks = exports.readContentBlocks();
+      const targets = [current, legacy].map(item => exports.findCorrectionTarget(item)?.id);
+      window.getSelection().selectAllChildren(document.querySelector('#steps thead'));
+      const selected = exports.readDiagnosisSelection().trim().replace(/\\s+/g, ' ');
+      const rendered = exports.renderCorrections([current, legacy], () => {});
+      const highlights = Array.from(CSS.highlights.get('zhihu-revisit-quote') ?? [], range => ({
+        start: range.startContainer.textContent,
+        end: range.endContainer.textContent,
+      }));
+      const markerTargets = Array.from(document.querySelectorAll('[data-zhihu-revisit-marker]'),
+        marker => marker.previousElementSibling?.id);
+      const afterRender = exports.readContentBlocks();
+      document.querySelector('#steps tbody tr td').textContent = '100';
+      const staleTarget = exports.findCorrectionTarget(current)?.id ?? null;
+      document.getElementById('result').textContent = JSON.stringify({
+        blocks, targets, selected, rendered, highlights, markerTargets, afterRender, staleTarget,
+      });
+      </script>`);
+    const run = spawnSync(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-networking',
+      '--user-data-dir=' + join(directory, 'profile'), '--dump-dom', pathToFileURL(fixture).href,
+    ], { windowsHide: true, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 0, run.error?.message || run.stderr);
+    const output = run.stdout.match(/<pre id="result">(.*?)<\/pre>/s);
+    assert.ok(output, '未找到浏览器测试结果');
+    const result = JSON.parse(output[1]);
+    assert.deepEqual(result.blocks, [
+      'Before the table.', 'Time step\tblank\tA\n1\t0.1\t0.6\n2\t\t0.4', 'old\trow\ntwo\tcells', 'After the table.',
+    ]);
+    assert.deepEqual(result.targets, ['steps', 'legacy']);
+    assert.equal(result.selected, 'Time step blank A');
+    assert.equal(result.rendered, 2);
+    assert.deepEqual(result.highlights, [{ start: 'blank', end: '0.6' }, { start: 'old', end: 'cells' }]);
+    assert.deepEqual(result.markerTargets, result.targets);
+    assert.deepEqual(result.afterRender, result.blocks);
+    assert.equal(result.staleTarget, null);
+  } finally {
+    assert.ok(directory.startsWith(prefix));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
