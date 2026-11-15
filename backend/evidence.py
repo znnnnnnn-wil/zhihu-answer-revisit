@@ -31,6 +31,9 @@ OFFICIAL_HOSTS = {
     "flask.palletsprojects.com", "docs.sqlalchemy.org",
 }
 
+PANDAS_APPEND_URL = "https://pandas.pydata.org/docs/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
+LEGACY_PANDAS_APPEND_URL = "https://pandas.pydata.org/pandas-docs/version/2.0.0/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
+
 
 def known_evidence(text: str) -> list[Evidence]:
     evidence = []
@@ -51,7 +54,7 @@ def known_evidence(text: str) -> list[Evidence]:
         ))
     if ("pandas" in text.lower() or "DataFrame" in text) and re.search(r"\.append\s*\(", text):
         evidence.append(Evidence(
-            url="https://pandas.pydata.org/pandas-docs/version/2.0.0/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes",
+            url=PANDAS_APPEND_URL,
             excerpt="Pandas 2.0 removed the deprecated Series.append() and DataFrame.append() methods and directs users to concat(). This change applies to pandas objects, while ordinary Python list.append() remains supported. The shape of a Series or DataFrame must be considered when constructing the concat input.",
         ))
     return evidence

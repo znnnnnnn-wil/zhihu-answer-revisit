@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import create_app
 from backend.corrections import SEED, initialize_database
+from backend.evidence import LEGACY_PANDAS_APPEND_URL, PANDAS_APPEND_URL, known_evidence
 
 
 OWNER_A, OWNER_B = "a" * 32, "b" * 128
@@ -73,6 +74,20 @@ class SharedControlsTests(unittest.TestCase):
                 self.assertEqual(visible_ids, {expected} if expected else set())
                 self.assertNotIn("owner_hash", response.text)
                 self.assertNotIn(OWNER_A, response.text)
+
+    def test_legacy_pandas_evidence_link_opens_without_changing_share_identity(self):
+        self.assertEqual(str(known_evidence("df = pd.DataFrame(); df.append(other)")[0].url), PANDAS_APPEND_URL)
+        legacy_payload = {**PAYLOAD, "evidenceUrl": LEGACY_PANDAS_APPEND_URL}
+        headers = self.headers(OWNER_A)
+        first = self.client.post("/api/corrections", json=legacy_payload, headers=headers).json()["correction"]
+        retry = self.client.post("/api/corrections", json=legacy_payload, headers=headers).json()["correction"]
+        self.assertEqual(retry["id"], first["id"])
+        self.assertEqual(first["evidenceUrl"], PANDAS_APPEND_URL)
+
+        visible = next(row for row in self.listing(OWNER_B).json()["corrections"] if row["id"] == first["id"])
+        self.assertEqual(visible["evidenceUrl"], PANDAS_APPEND_URL)
+        self.assertFalse(visible["canWithdraw"])
+        self.assertEqual(self.withdraw(first["id"], OWNER_A).status_code, 200)
 
     def test_withdraw_permissions_and_retry(self):
         owned = self.share(OWNER_A)
