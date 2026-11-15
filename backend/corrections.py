@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field, HttpUrl
 
+from .evidence import LEGACY_PANDAS_APPEND_URL, PANDAS_APPEND_URL
 from .source import content_key
 
 
@@ -121,8 +122,11 @@ def insert_correction(database: sqlite3.Connection, key: str, correction: Correc
 
 
 def owned_correction(row: sqlite3.Row, owner_hash: str | None) -> Correction:
-    return Correction(**row, canWithdraw=bool(owner_hash and row["owner_hash"] == owner_hash
-                                              and row["verificationStatus"] == "reader-confirmed"))
+    fields = dict(row)
+    if fields["evidenceUrl"] == LEGACY_PANDAS_APPEND_URL:
+        fields["evidenceUrl"] = PANDAS_APPEND_URL
+    return Correction(**fields, canWithdraw=bool(owner_hash and row["owner_hash"] == owner_hash
+                                                and row["verificationStatus"] == "reader-confirmed"))
 
 
 def create_router(database_path: Path) -> APIRouter:
