@@ -1,5 +1,5 @@
 import { browser } from 'wxt/browser';
-import { findCorrectionTarget, locateCorrection, readContentBlocks, readDiagnosisSelection, renderCorrections } from '../src/content';
+import { findCorrectionTarget, locateCorrection, readContentRuns, readDiagnosisSelection, renderCorrections } from '../src/content';
 import { isActiveCheck, isPageRequest, isZhihuContent } from '../src/protocol';
 import { sendApiMessage, sendRuntimeMessage } from '../src/messaging';
 import { groupCorrections } from '../src/corrections';
@@ -10,20 +10,20 @@ import '../src/markers.css';
 
 const markerSelector = '[data-zhihu-revisit-marker]';
 
-function extractPage(url: string, prioritizeSelection = true): PageContent {
+function extractPage(url: string, prioritizeSelection = true, targets?: Map<string, HTMLElement>): PageContent {
   const selectionText = prioritizeSelection ? window.getSelection()?.toString().trim().slice(0, 6000) ?? '' : '';
-  const blocks = readContentBlocks();
+  const blocks = readContentRuns();
   const normalizedSelection = selectionText.replace(/\s+/g, ' ');
   const selectedIndex = normalizedSelection
-    ? blocks.findIndex(text => text.replace(/\s+/g, ' ').includes(normalizedSelection))
+    ? blocks.findIndex(({ text }) => text.replace(/\s+/g, ' ').includes(normalizedSelection))
     : -1;
   const selectedBlock = blocks[selectedIndex];
   const segments: PageContent['segments'] = [];
-  const totalCharacters = blocks.reduce((total, block) => total + block.length, 0);
+  const totalCharacters = blocks.reduce((total, block) => total + block.text.length, 0);
   let remaining = 100000;
   let includedCharacters = 0;
   const ordered = selectedBlock ? [selectedBlock, ...blocks.filter((_text, index) => index !== selectedIndex)] : blocks;
-  for (const block of ordered) {
+  for (const { text: block, target } of ordered) {
     let offset = 0;
     while (offset < block.length && remaining > 0 && segments.length < 1000) {
       let end = Math.min(offset + 6000, offset + remaining, block.length);
@@ -32,7 +32,11 @@ function extractPage(url: string, prioritizeSelection = true): PageContent {
         if (naturalEnd > offset + 3000) end = naturalEnd;
       }
       const text = block.slice(offset, end).trim();
-      if (text) segments.push({ id: 'block-' + (segments.length + 1), text });
+      if (text) {
+        const id = 'block-' + (segments.length + 1);
+        segments.push({ id, text });
+        targets?.set(id, target);
+      }
       const consumed = end - offset;
       remaining -= consumed;
       includedCharacters += consumed;
@@ -67,8 +71,10 @@ export default defineContentScript({
     let automaticTimer: number | undefined;
     let disposed = false;
     let pageHidden = false;
+    let checkTargets = new Map<string, HTMLElement>();
     const checks = createCheckRunner(state => {
       if (disposed) return;
+      if (!state) checkTargets.clear();
       findings = (state?.findings ?? []).map((finding, index) => ({
         ...finding, id: 'preview-' + index, sourceUrl: location.href,
       }));
@@ -90,13 +96,15 @@ export default defineContentScript({
       automaticTimer = window.setTimeout(() => {
         automaticTimer = undefined;
         if (!canAutomaticallyCheck() || url !== location.href || backend !== serviceGeneration) return;
-        const page = extractPage(url, false);
+        const targets = new Map<string, HTMLElement>();
+        const page = extractPage(url, false, targets);
         if (!page.segments.length) return;
         const title = page.title.slice(0, 500);
         const body = JSON.stringify([title, page.segments.map(segment => segment.text), page.omittedCharacters]);
         if (checks.state() && body === automaticBody) return;
         automaticBody = body;
         automaticRun = true;
+        checkTargets = targets;
         void checks.start({ sourceUrl: page.url, title, segments: page.segments,
           automatic: true, omittedCharacters: page.omittedCharacters }, serviceUrl);
       }, 1200);
@@ -204,11 +212,13 @@ export default defineContentScript({
       }
       if (message.type === 'start-check') {
         if (message.url !== location.href || message.serviceUrl !== serviceUrl) { respond({ started: false }); return; }
-        const page = extractPage(location.href);
+        const targets = new Map<string, HTMLElement>();
+        const page = extractPage(location.href, true, targets);
         if (!page.segments.length) { respond({ started: false, error: '暂未读取到正文。请展开回答后重试。' }); return; }
         const quote = page.selection.replace(/\s+/g, ' ');
         const matching = quote ? page.segments.filter(segment => segment.text.replace(/\s+/g, ' ').includes(quote)) : [];
         automaticRun = false;
+        checkTargets = targets;
         void checks.start({ sourceUrl: page.url, title: page.title.slice(0, 500), automatic: false,
           segments: message.context.errorReport && matching.length ? matching : page.segments,
           omittedCharacters: page.omittedCharacters, ...message.context }, serviceUrl);
@@ -220,6 +230,14 @@ export default defineContentScript({
       if (message.type === 'locate-correction') {
         const current = message.url === location.href && message.serviceUrl === serviceUrl;
         respond({ located: current && locateCorrection(message.correction) });
+      }
+      if (message.type === 'locate-finding') {
+        const state = checks.state();
+        const current = message.url === location.href && message.serviceUrl === serviceUrl
+          && !!state && state.id === message.checkId
+          && state.findings.some(finding => finding.segmentId === message.segmentId && finding.quote === message.quote);
+        respond({ located: current && locateCorrection({ sourceUrl: message.url, quote: message.quote },
+          checkTargets.get(message.segmentId)) });
       }
       if (message.type === 'refresh-corrections') {
         void refresh().then(() => respond({ refreshed: true }));

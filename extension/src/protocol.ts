@@ -38,6 +38,7 @@ export type PageRequest =
   | { type: 'start-check'; url: string; serviceUrl: string; context: Pick<AnalysisRequest, 'errorReport' | 'targetEnvironment' | 'evidence'> }
   | { type: 'filter-corrections'; corrections: SharedCorrection[] }
   | { type: 'locate-correction'; url: string; serviceUrl: string; correction: SharedCorrection }
+  | { type: 'locate-finding'; url: string; serviceUrl: string; checkId: string; segmentId: string; quote: string }
   | { type: 'refresh-corrections' };
 
 export interface PageResponseMap {
@@ -48,6 +49,7 @@ export interface PageResponseMap {
   'start-check': { started: boolean; error?: string };
   'filter-corrections': SharedCorrection[];
   'locate-correction': { located: boolean };
+  'locate-finding': { located: boolean };
   'refresh-corrections': { refreshed: boolean };
 }
 
@@ -60,7 +62,7 @@ export type RuntimeRequest = ApiRequest | RuntimeNotification;
 export type RuntimeResponse<T extends RuntimeRequest> = T extends ApiRequest ? ApiResponse<T> : void;
 
 const apiTypes = new Set<string>(['corrections', 'diagnose', 'analyze', 'withdraw', 'check-create', 'check-read', 'check-stop', 'share']);
-const pageTypes = new Set<string>(['page-content', 'diagnosis-selection', 'check-state', 'stop-check', 'start-check', 'filter-corrections', 'locate-correction', 'refresh-corrections']);
+const pageTypes = new Set<string>(['page-content', 'diagnosis-selection', 'check-state', 'stop-check', 'start-check', 'filter-corrections', 'locate-correction', 'locate-finding', 'refresh-corrections']);
 
 function messageType(value: unknown): string | undefined {
   return typeof value === 'object' && value !== null && 'type' in value && typeof value.type === 'string'

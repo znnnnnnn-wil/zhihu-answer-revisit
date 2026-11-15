@@ -36,6 +36,7 @@ export function usePageSession(client = browser) {
   const activeTabId = ref<number>();
   const serviceUrl = ref(DEFAULT_BACKEND_URL);
   const findings = ref<Finding[]>([]);
+  const checkId = ref('');
   const status = ref('');
   const checkStatus = ref('');
   const pageNeedsReload = ref(false);
@@ -73,6 +74,7 @@ export function usePageSession(client = browser) {
     checkRead++;
     busy.value = false;
     findings.value = [];
+    checkId.value = '';
     checkStatus.value = '';
     for (const listener of resets) listener();
   }
@@ -86,6 +88,7 @@ export function usePageSession(client = browser) {
       || result.serviceUrl !== snapshot.serviceUrl) return;
     const state = result.state;
     findings.value = state?.findings ?? [];
+    checkId.value = state?.id ?? '';
     busy.value = state?.phase === 'classifying' || state?.phase === 'checking';
     checkStatus.value = describeCheck(state);
   }
@@ -118,6 +121,7 @@ export function usePageSession(client = browser) {
     pageNeedsReload.value = !extracted;
     if (!extracted) {
       findings.value = [];
+      checkId.value = '';
       checkStatus.value = '';
       busy.value = false;
     } else {
@@ -138,6 +142,7 @@ export function usePageSession(client = browser) {
     if (!snapshot) return;
     busy.value = true;
     findings.value = [];
+    checkId.value = '';
     status.value = '';
     for (const listener of analysisStarts) listener();
     const result = await sendPageMessage(snapshot.tabId, {
@@ -219,7 +224,7 @@ export function usePageSession(client = browser) {
     analysisStarts.clear();
   });
 
-  return { page, activeTabId, serviceUrl, findings, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  return { page, activeTabId, serviceUrl, findings, checkId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
     refresh, readCheck, analyze, stopAnalysis, reloadPage, capture, isCurrent, isAnalysisCurrent,
     onReset(listener: () => void) { resets.add(listener); },
     onPageLoaded(listener: PageLoaded) { pageLoads.add(listener); },

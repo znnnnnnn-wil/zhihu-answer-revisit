@@ -179,29 +179,45 @@ export function readDiagnosisSelection(root: Document = document): string {
   return Array.from(boundaries).some(node => !node.matches(markerSelector) && range.intersectsNode(node)) ? '' : quote;
 }
 
-export function readContentBlocks(root: Document = document): string[] {
+export function readContentRuns(root: Document = document): { text: string; target: HTMLElement }[] {
   const source = parseSource(root.URL);
   if (!source) return [];
   const blocks = contentBlocks(root, source);
   const topBlocks = blocks.filter(block => !blocks.some(other => other !== block && other.contains(block)));
-  const runs: string[] = [];
+  const runs: { text: string; target: HTMLElement }[] = [];
   for (const block of topBlocks) {
+    const boundaries: HTMLElement[] = [];
     let text = '';
     function flush() {
-      if (text.trim()) runs.push(text.trim());
+      if (text.trim()) runs.push({ text: text.trim(), target: boundaries.at(-1) ?? block });
       text = '';
     }
-    walkBlockText(block, value => { text += value; }, flush);
+    walkBlockText(block, value => { text += value; }, element => {
+      flush();
+      if (!element) return;
+      if (boundaries.at(-1) === element) boundaries.pop();
+      else boundaries.push(element);
+    });
     flush();
   }
   return runs;
 }
 
-export function findCorrectionTarget(correction: Correction, root: Document = document): HTMLElement | null {
+export function readContentBlocks(root: Document = document): string[] {
+  return readContentRuns(root).map(run => run.text);
+}
+
+type OriginalQuote = Pick<Correction, 'sourceUrl' | 'quote'>;
+
+export function findCorrectionTarget(correction: OriginalQuote, root: Document = document,
+                                     preferredTarget?: HTMLElement): HTMLElement | null {
   const source = parseSource(correction.sourceUrl);
   const quote = normalizeQuote(correction.quote);
   if (!source || !quote) return null;
   const blocks = contentBlocks(root, source);
+  if (preferredTarget) {
+    return blocks.includes(preferredTarget) && blockText(preferredTarget).includes(quote) ? preferredTarget : null;
+  }
   let matches = blocks.filter(block => blockText(block).includes(quote));
   if (!matches.length) {
     // Older shared quotes can contain concatenated table cells.
@@ -266,8 +282,8 @@ function findQuoteRange(block: HTMLElement, quote: string): Range | null {
   return ambiguous ? null : match;
 }
 
-export function locateCorrection(correction: Correction): boolean {
-  const target = findCorrectionTarget(correction);
+export function locateCorrection(correction: OriginalQuote, preferredTarget?: HTMLElement): boolean {
+  const target = findCorrectionTarget(correction, document, preferredTarget);
   if (!target) return false;
   const view = target.ownerDocument.defaultView;
   const behavior = view?.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';

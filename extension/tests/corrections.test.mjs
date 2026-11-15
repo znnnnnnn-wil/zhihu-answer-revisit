@@ -1,8 +1,65 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { A, correction, defer, finding, flush, url, load, harness, view } from './helpers/runtime.mjs';
+import { A, B, config, contentHarness, correction, defer, finding, flush, url, load, harness, view } from './helpers/runtime.mjs';
 
 const { correctionKey, groupCorrections } = load('src/corrections.ts');
+
+test('版本提醒定位检查时的正文，即使原文重复且检查顺序改变', async () => {
+  const h = harness();
+  h.store[config.AUTO_CHECK_KEY] = false;
+  const body = ['repeat', 'repeat', 'old text'];
+  const match = { ...finding, segmentId: 'block-3', quote: 'repeat' };
+  let segments;
+  h.browser.runtime.sendMessage = async message => {
+    if (message.type === 'check-create') {
+      segments = message.input.segments;
+      return { id: 'check', phase: 'completed', findings: [match], checked: 3, total: 3 };
+    }
+    return { corrections: [] };
+  };
+  const content = contentHarness(h, body);
+  h.browser.tabs.sendMessage = async (_tab, message) => content.send(message);
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  await panel.analyze();
+  assert.equal(segments.map(segment => segment.text).join(','), 'old text,repeat,repeat');
+  assert.equal(panel.findings.value.length, 1);
+
+  await panel.locateFinding(panel.findings.value[0]);
+  assert.equal(content.located[0].quote, 'repeat');
+  assert.deepEqual(content.locatedTargets, [2]);
+  assert.equal(panel.selectedCorrection.value, null);
+  assert.deepEqual(h.scrolls, []);
+
+  const old = { type: 'locate-finding', url, serviceUrl: A, checkId: 'previous', segmentId: match.segmentId, quote: match.quote };
+  assert.equal(content.send(old).located, false);
+  assert.deepEqual(content.locatedTargets, [2]);
+});
+
+test('版本提醒仅在当前侧栏卡片提示定位失败', async () => {
+  const h = harness();
+  const result = defer();
+  const send = h.browser.tabs.sendMessage;
+  h.browser.tabs.sendMessage = async (tabId, message) => {
+    if (message.type === 'check-state') return { url, serviceUrl: h.store.backendUrl,
+      state: { id: 'check', phase: 'completed', findings: [finding] } };
+    if (message.type === 'locate-finding') return result.promise;
+    return send(tabId, message);
+  };
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  const first = panel.locateFinding(panel.findings.value[0]);
+  result.resolve({ located: false });
+  await first;
+  assert.equal(panel.unlocatedFinding.value, panel.findings.value[0]);
+
+  const late = defer();
+  h.browser.tabs.sendMessage = (tabId, message) => message.type === 'locate-finding' ? late.promise : send(tabId, message);
+  const locating = panel.locateFinding(panel.findings.value[0]);
+  h.change(B);
+  await flush();
+  late.resolve({ located: false });
+  await locating;
+  assert.equal(panel.unlocatedFinding.value, undefined);
+});
 
 test('同原句合并卡片保留本人撤回 ID，已复现优先且不同回答独立', () => {
   const mine = { ...correction, id: 'mine', canWithdraw: true, affectedVersions: 'Python >= 3.10' };
