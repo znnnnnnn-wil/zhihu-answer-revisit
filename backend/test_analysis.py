@@ -16,8 +16,9 @@ BUILTIN_URL = "https://docs.python.org/3.10/whatsnew/3.10.html#removed"
 
 
 def finding(**changes):
-    return {"segmentId": "step", "quote": QUOTE, "summary": "版本变化", "affectedVersions": "3.10+",
-            "suggestion": "from collections.abc import Iterable", "evidenceUrl": BUILTIN_URL, **changes}
+    value = {"segmentId": "step", "quote": QUOTE, "summary": "版本变化", "affectedVersions": "3.10+",
+             "suggestion": "from collections.abc import Iterable", "evidenceUrl": BUILTIN_URL, **changes}
+    return analysis.Finding.model_validate(value).model_dump(mode="json")
 
 
 class AnalysisTests(unittest.TestCase):
@@ -62,7 +63,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual([call.kwargs["timeout"] for call in self.complete.call_args_list], [10, 25])
         self.search.assert_not_called()
 
-    def test_partial_search_merges_sources_without_overwriting_builtin_or_reader_excerpt(self):
+    def test_partial_search_preserves_builtin_and_replaces_untrusted_reader_excerpt(self):
         reader_url = "https://docs.python.org/3/library/collections.abc.html"
         search_url = "https://docs.python.org/3/whatsnew/3.10.html"
         plan = {"queries": [{"query": "Python collections Iterable removed", "hosts": ["docs.python.org"]}]}
@@ -78,7 +79,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn("部分官方检索未完成", response.json()["message"])
         sent_evidence = {item["url"]: item["excerpt"] for item in self.complete.call_args.args[-1]["evidence"]}
         self.assertEqual(sent_evidence[BUILTIN_URL], known_evidence(QUOTE)[0].excerpt)
-        self.assertEqual(sent_evidence[reader_url], "reader supplied")
+        self.assertEqual(sent_evidence[reader_url], "search replacement")
         self.assertEqual(sent_evidence[search_url], "search result")
 
     def test_search_failure_without_fallback_evidence_returns_empty_findings(self):

@@ -212,7 +212,7 @@ class CheckManager:
                 if result.message and result.message not in notes:
                     notes.append(result.message)
                 for finding in result.findings:
-                    key = (finding.segmentId, finding.quote)
+                    key = finding.id
                     if key not in seen:
                         seen.add(key)
                         findings.append(finding)

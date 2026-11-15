@@ -3,10 +3,11 @@
 import os
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StrictBool, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StrictBool, computed_field, field_validator, model_validator
 
 from . import llm
 from .evidence import Evidence, OFFICIAL_HOSTS, SearchPlan, known_evidence, search_evidence
+from .grounding import EvidenceRecord, identity, make_record
 from .source import ZhihuSource
 
 
@@ -45,10 +46,18 @@ class Finding(BaseModel):
     suggestion: str = Field(min_length=1, max_length=2000)
     evidenceUrl: HttpUrl
 
+    @computed_field
+    @property
+    def id(self) -> str:
+        # 同一原文可以涉及不同问题；身份不能只由位置和引文决定。
+        return identity("f-", [self.segmentId, self.quote, self.summary, self.affectedVersions,
+                               self.suggestion, str(self.evidenceUrl)])
+
 
 class AnalysisResponse(BaseModel):
     findings: list[Finding] = Field(default_factory=list, max_length=24)
     message: str | None = None
+    evidenceRecords: list[EvidenceRecord] = Field(default_factory=list, exclude=True)
 
 
 class DiagnosisRequest(ZhihuSource):
@@ -106,10 +115,10 @@ def diagnose_quote(request: DiagnosisRequest) -> DiagnosisResponse:
 def analyze_segments(request: AnalysisRequest, *, library_context: str = "") -> AnalysisResponse:
     settings = llm.model_settings()
 
-    evidence_by_url = {str(item.url): item for item in request.evidence}
+    records = {str(item.url): make_record(item, "provided") for item in request.evidence}
     text = "\n".join(segment.text for segment in request.segments)
     for item in known_evidence(text, library_context=library_context):
-        evidence_by_url[str(item.url)] = item
+        records[str(item.url)] = make_record(item, "builtin")
     search_secret = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()
     coverage = "自动全网检索尚未配置，本次仅核对内置迁移依据和补充材料覆盖的内容。"
     if search_secret:
@@ -127,17 +136,19 @@ def analyze_segments(request: AnalysisRequest, *, library_context: str = "") -> 
             )
             searched, failed = search_evidence(plan, search_secret)
             for item in searched:
-                evidence_by_url.setdefault(str(item.url), item)
+                # 服务端取得的摘要优先于读者自填材料；两者都不等同于来源正文。
+                if str(item.url) not in records or records[str(item.url)].origin == "provided":
+                    records[str(item.url)] = make_record(item, "search")
             coverage = "部分官方检索未完成，本次按已取得的依据核对。" if failed else "已结合官方站点检索摘要和可用迁移依据核对。"
             if not plan.queries:
                 coverage = "暂未识别可检索的官方站点，本次按内置迁移依据和补充材料核对。"
         except (HTTPException, OSError, KeyError, IndexError, TypeError, AttributeError, ValueError):
             coverage = "自动检索暂时不可用，本次按内置迁移依据和补充材料核对。"
-    if not evidence_by_url:
+    if not records:
         return AnalysisResponse(message=coverage + " 当前片段缺少可核查的版本依据，暂时无法给出勘误建议。")
 
     payload = request.model_dump(mode="json", exclude={"quote", "evidence"}, exclude_none=True)
-    payload["evidence"] = [item.model_dump(mode="json") for item in evidence_by_url.values()]
+    payload["evidence"] = [item.model_dump(mode="json") for item in records.values()]
     if library_context:
         payload["articleContext"] = library_context
     findings = llm.model_response(AnalysisResponse, settings, SYSTEM_PROMPT, payload).findings
@@ -146,16 +157,16 @@ def analyze_segments(request: AnalysisRequest, *, library_context: str = "") -> 
     valid_findings = []
     seen = set()
     for finding in findings:
-        key = (finding.segmentId, finding.quote)
+        key = finding.id
         if key in seen or not finding.quote.strip():
             continue
         if finding.quote not in segments_by_id.get(finding.segmentId, ""):
             continue
-        if str(finding.evidenceUrl) not in evidence_by_url:
+        if str(finding.evidenceUrl) not in records:
             continue
         seen.add(key)
         valid_findings.append(finding)
 
     if not valid_findings:
-        return AnalysisResponse(message=coverage + " 当前片段和来源未形成可核查的勘误建议。")
-    return AnalysisResponse(findings=valid_findings, message=coverage)
+        return AnalysisResponse(message=coverage + " 当前片段和来源未形成可核查的勘误建议。", evidenceRecords=list(records.values()))
+    return AnalysisResponse(findings=valid_findings, message=coverage, evidenceRecords=list(records.values()))
