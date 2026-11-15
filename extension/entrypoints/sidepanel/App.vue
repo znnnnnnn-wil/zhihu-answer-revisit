@@ -116,7 +116,13 @@ function onFindingCardClick(finding: Finding) {
               </template>
               <p v-if="!card.grouped && unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
               <a v-if="!card.grouped && safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
-              <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click.stop="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
+              <component :is="card.suggestion ? 'details' : 'div'" :class="{ 'finding-share-preview': card.suggestion }" @click.stop>
+                <template v-if="card.suggestion">
+                  <summary>查看并分享这处改法</summary>
+                  <pre>{{ item.suggestion }}</pre>
+                </template>
+                <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click.stop="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
+              </component>
             </div>
           </component>
         </article>
@@ -188,6 +194,8 @@ a { color: #1c57ca; font-size: 12px; }
 .finding-locations { border: 0; border-top: 1px solid #e0e7f1; border-radius: 0; margin: 10px 0 0; padding: 9px 0 0; cursor: default; }
 .finding-locations > summary { color: #234f91; font-size: 12px; }
 .finding-locations[open] > summary { margin-bottom: 10px; }
+.finding-share-preview { border: 0; margin: 8px 0 0; padding: 0; cursor: default; }
+.finding-share-preview > summary { color: #234f91; font-size: 12px; }
 .finding-member + .finding-member { border-top: 1px solid #e0e7f1; margin-top: 12px; padding-top: 12px; }
 .member-location { font-size: 12px; }
 </style>
