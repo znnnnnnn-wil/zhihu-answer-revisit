@@ -1,0 +1,116 @@
+import unittest
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+from backend import llm, review
+from backend.analysis import Finding, Segment
+from backend.grounding import EvidenceRecord
+
+
+URL = "https://game.example/patch/1.8"
+TEXT = "PC 1.8: sprint cooldown changed from 10 to 6 seconds. Stamina cost changed from 20 to 15."
+
+
+def finding(identity, quote=None, **changes):
+    quote = quote or {"F1": "cooldown 10", "F2": "wait 10", "F3": "stamina 20"}.get(identity, "same quote")
+    return Finding(segmentId="step", quote=quote, summary="旧数值 " + identity, affectedVersions="PC 1.8+",
+                   suggestion="更新冷却时间", evidenceUrl=URL, **changes)
+
+
+def record(identity="E1", origin="fetched", **changes):
+    return EvidenceRecord(id=identity, url=URL, excerpt=TEXT, origin=origin, **changes)
+
+
+def group(members=None, citations=None, **changes):
+    ids = {key: finding(key).id for key in ("F1", "F2", "F3")}
+    members = [ids.get(key, key) for key in (members or ["F1", "F2"])]
+    return {"subject": "冲刺", "aspect": "冷却", "change": "10秒变为6秒", "scope": "PC 1.8+",
+            "summary": "PC 1.8 缩短冲刺冷却", "affectedVersions": "PC 1.8+", "findingIds": members,
+            "citations": citations or [{"evidenceId": "E1", "quote": "PC 1.8: sprint cooldown changed from 10 to 6 seconds."}],
+            **changes}
+
+
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.findings = [finding("F1"), finding("F2", "wait 10"), finding("F3", "stamina 20")]
+
+    def validate(self, groups, records=None, findings=None):
+        decision = review.ReviewDecision.model_validate({"groups": groups})
+        return review.validate_groups(decision, findings or self.findings, records or [record()])
+
+    def test_group_preserves_member_identity_and_leaves_other_problem_alone(self):
+        groups = self.validate([group()])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].findingIds, [item.id for item in self.findings[:2]])
+        self.assertEqual([item.quote for item in self.findings], ["cooldown 10", "wait 10", "stamina 20"])
+        self.assertEqual(groups[0].id, self.validate([group(["F2", "F1"])])[0].id)
+
+    def test_same_original_quote_can_have_distinct_problem_ids(self):
+        findings = [finding("F1", "same quote"), finding("F2", "same quote"), finding("F3", "same quote"), finding("F4", "same quote")]
+        groups = self.validate([group([item.id for item in findings[:2]]),
+                                group([item.id for item in findings[2:]], aspect="体力", change="20变15")], findings=findings)
+        self.assertEqual(len(groups), 2)
+        self.assertNotEqual(groups[0].id, groups[1].id)
+
+    def test_unknown_and_duplicate_members_reject_whole_proposal(self):
+        self.assertEqual(self.validate([group(["F1", "unknown"])]), [])
+        self.assertEqual(self.validate([group(["F1", "F1"])]), [])
+        self.assertEqual(self.validate([group(), group(["F2", "F3"])]), [])
+
+    def test_only_fetched_text_can_establish_group(self):
+        for origin in ("provided", "builtin", "search"):
+            with self.subTest(origin=origin):
+                self.assertEqual(self.validate([group()], [record(origin=origin)]), [])
+
+    def test_unresolved_followup_cannot_also_establish_a_group(self):
+        decision = review.ReviewDecision.model_validate({"groups": [group()], "followups": [
+            {"findingIds": [self.findings[0].id], "query": "PC or mobile", "hosts": ["game.example"],
+             "reason": "适用平台尚未确认"}]})
+        self.assertEqual(review.validate_groups(decision, self.findings, [record()]), [])
+
+    def test_quote_presence_normalizes_only_whitespace(self):
+        proposal = group(citations=[{"evidenceId": "E1", "quote": "PC 1.8:\n sprint cooldown changed from 10 to 6 seconds."}])
+        self.assertEqual(len(self.validate([proposal])), 1)
+        for citation in ({"evidenceId": "unknown", "quote": TEXT}, {"evidenceId": "E1", "quote": "cooldown changed from 10 to 5"}):
+            self.assertEqual(self.validate([group(citations=[citation])]), [])
+
+    def test_every_member_requires_matching_source_citation(self):
+        other = "https://game.example/console/1.8"
+        findings = [self.findings[0], self.findings[1].model_copy(update={"evidenceUrl": other})]
+        self.assertEqual(self.validate([group()], findings=findings), [])
+
+    def test_review_model_reads_member_context_and_can_request_specific_followup(self):
+        response = {"groups": [group()], "followups": [{"findingIds": [self.findings[2].id], "query": "PC 1.8 sprint stamina",
+                                                       "hosts": ["game.example"], "reason": "缺少体力公告上下文"}]}
+        with patch.object(llm, "model_response", return_value=review.ReviewDecision.model_validate(response)) as model:
+            decision = review.review_findings(self.findings, [record()], [Segment(id="step", text="all context"),
+                                                                           Segment(id="other", text="unrelated")],
+                                              settings=("base", "key", "model"))
+        payload = model.call_args.args[-1]
+        self.assertEqual(payload["segments"], [{"id": "step", "text": "all context"},
+                                              {"id": "other", "text": "unrelated"}])
+        self.assertEqual(decision.followups[0].findingIds, [self.findings[2].id])
+        self.assertEqual(len(review.validate_groups(decision, self.findings, [record()])), 1)
+
+    def test_conflicting_snapshot_identity_cannot_supply_group_evidence(self):
+        conflicting = record().model_copy(update={"excerpt": "different snapshot"})
+        self.assertEqual(self.validate([group()], [record(), conflicting]), [])
+        self.assertEqual(len(self.validate([group()], [record(), record()])), 1)
+
+    def test_model_failure_is_visible_to_orchestrator_for_fallback(self):
+        with patch.object(llm, "model_response", side_effect=HTTPException(502, "unavailable")):
+            with self.assertRaises(HTTPException):
+                review.review_findings(self.findings, [record()], [], settings=("base", "key", "model"))
+
+    def test_budget_overflow_and_singleton_skip_model_without_dropping_findings(self):
+        with patch.object(llm, "model_response") as model:
+            self.assertEqual(review.review_findings(self.findings[:1], [record()], []).groups, [])
+            self.assertEqual(review.review_findings(self.findings * 30, [record()], []).groups, [])
+            huge = [record().model_copy(update={"excerpt": "x" * 80001})]
+            self.assertEqual(review.review_findings(self.findings, huge, []).groups, [])
+            model.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
