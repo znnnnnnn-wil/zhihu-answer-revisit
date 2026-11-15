@@ -8,6 +8,8 @@ import { AUTO_CHECK_KEY, BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendU
 import type { PageContent, SharedCorrection } from '../src/protocol';
 import '../src/markers.css';
 
+const markerSelector = '[data-zhihu-revisit-marker]';
+
 function extractPage(url: string, prioritizeSelection = true): PageContent {
   const selectionText = prioritizeSelection ? window.getSelection()?.toString().trim().slice(0, 6000) ?? '' : '';
   const blocks = readContentBlocks();
@@ -59,6 +61,7 @@ export default defineContentScript({
     let serviceGeneration = 0;
     let autoEnabled = false;
     let automaticRun = false;
+    let automaticBody: string | undefined;
     let serviceUrl = DEFAULT_BACKEND_URL;
     let renderTimer: number | undefined;
     let automaticTimer: number | undefined;
@@ -73,19 +76,28 @@ export default defineContentScript({
       void sendRuntimeMessage({ type: 'check-updated' }).catch(() => {});
     });
 
+    function canAutomaticallyCheck() {
+      return !disposed && !pageHidden && autoEnabled && (!checks.state() || automaticRun)
+        && !!serviceUrl && isZhihuContent(location.href);
+    }
+
     function scheduleAutomaticCheck(bodyChanged = false) {
-      if (disposed || pageHidden || !autoEnabled || checks.state() || !serviceUrl || !isZhihuContent(location.href)) return;
+      if (!canAutomaticallyCheck()) return;
       if (automaticTimer !== undefined && !bodyChanged) return;
       clearTimeout(automaticTimer);
       const url = location.href;
       const backend = serviceGeneration;
       automaticTimer = window.setTimeout(() => {
         automaticTimer = undefined;
-        if (disposed || pageHidden || !autoEnabled || checks.state() || url !== location.href || backend !== serviceGeneration) return;
+        if (!canAutomaticallyCheck() || url !== location.href || backend !== serviceGeneration) return;
         const page = extractPage(url, false);
         if (!page.segments.length) return;
+        const title = page.title.slice(0, 500);
+        const body = JSON.stringify([title, page.segments.map(segment => segment.text), page.omittedCharacters]);
+        if (checks.state() && body === automaticBody) return;
+        automaticBody = body;
         automaticRun = true;
-        void checks.start({ sourceUrl: page.url, title: page.title.slice(0, 500), segments: page.segments,
+        void checks.start({ sourceUrl: page.url, title, segments: page.segments,
           automatic: true, omittedCharacters: page.omittedCharacters }, serviceUrl);
       }, 1200);
     }
@@ -132,9 +144,10 @@ export default defineContentScript({
 
     const observer = new MutationObserver(records => {
       updateUrl();
-      const relevant = records.some(record => record.type === 'characterData'
+      const relevant = records.some(record => (record.type === 'characterData'
+        && !record.target.parentElement?.closest(markerSelector))
         || [...record.addedNodes, ...record.removedNodes].some(node =>
-          !(node instanceof HTMLElement && node.matches('[data-zhihu-revisit-marker]'))));
+          !(node instanceof HTMLElement && node.matches(markerSelector))));
       const bodyChanged = records.some(record => {
         const element = record.target.nodeType === 1 ? record.target as Element : record.target.parentElement;
         return element?.closest('.RichText, article, [itemprop="articleBody"]');
@@ -183,7 +196,10 @@ export default defineContentScript({
       if (message.type === 'check-state') respond({ url: location.href, serviceUrl, state: checks.state(), run: checks.run() });
       if (message.type === 'stop-check') {
         const current = message.url === location.href && message.serviceUrl === serviceUrl && message.run === checks.run();
-        if (current) checks.stop();
+        if (current) {
+          automaticRun = false;
+          checks.stop();
+        }
         respond({ stopped: current });
       }
       if (message.type === 'start-check') {
@@ -236,7 +252,10 @@ export default defineContentScript({
       if (changes[AUTO_CHECK_KEY]) {
         autoEnabled = changes[AUTO_CHECK_KEY].newValue !== false;
         if (autoEnabled) scheduleAutomaticCheck();
-        else if (automaticRun) checks.stop();
+        else if (automaticRun && isActiveCheck(checks.state())) {
+          automaticBody = undefined;
+          checks.stop();
+        }
       }
     };
     browser.storage.onChanged.addListener(onStorageChanged);

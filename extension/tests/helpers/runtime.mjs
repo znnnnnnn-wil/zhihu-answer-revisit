@@ -148,6 +148,13 @@ export function contentHarness(h, blocks = ['intro', 'old text']) {
   const renders = [];
   const located = [];
   const events = new Map();
+  let onMutation;
+  class ElementFixture {
+    nodeType = 1;
+    constructor(marker = false) { this.marker = marker; }
+    matches() { return this.marker; }
+    closest() { return this; }
+  }
   let selection = '';
   let nextTimer = 0;
   const globals = {
@@ -165,7 +172,12 @@ export function contentHarness(h, blocks = ['intro', 'old text']) {
     ...globals, defineContentScript: value => value, location,
     document: { body: {}, querySelector: () => null, title: '教程', getSelection: () => ({ isCollapsed: !selection }) },
     window: { setTimeout: globals.setTimeout, getSelection: () => 'old text' },
-    MutationObserver: class { observe() {} disconnect() {} },
+    HTMLElement: ElementFixture,
+    MutationObserver: class {
+      constructor(callback) { onMutation = callback; }
+      observe() {}
+      disconnect() {}
+    },
   });
   script.default.main({
     addEventListener(_target, name, cb) { events.set(name, cb); },
@@ -175,6 +187,9 @@ export function contentHarness(h, blocks = ['intro', 'old text']) {
   return {
     renders, located,
     navigate(href) { location.href = href; events.get('wxt:locationchange')(); },
+    mutateBody({ marker = false } = {}) {
+      onMutation([{ type: 'childList', target: new ElementFixture(), addedNodes: [new ElementFixture(marker)], removedNodes: [] }]);
+    },
     select(quote) { selection = quote; events.get('selectionchange')(); },
     send(message) { let response; listener(message, {}, value => { response = value; }); return response; },
     async tick() {
