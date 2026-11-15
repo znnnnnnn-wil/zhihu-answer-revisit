@@ -147,6 +147,7 @@ export function contentHarness(h, blocks = ['intro', 'old text']) {
   const timers = new Map();
   const renders = [];
   const located = [];
+  const locatedTargets = [];
   const events = new Map();
   let onMutation;
   class ElementFixture {
@@ -164,9 +165,10 @@ export function contentHarness(h, blocks = ['intro', 'old text']) {
   const script = load('entrypoints/content.ts', {
     'wxt/browser': { browser: h.browser },
     '../src/content': {
-      readContentBlocks: () => blocks, readDiagnosisSelection: () => selection,
+      readContentRuns: () => blocks.map((text, index) => ({ text, target: index + 1 })),
+      readDiagnosisSelection: () => selection,
       renderCorrections: rows => renders.push(rows), findCorrectionTarget: () => true,
-      locateCorrection: item => { located.push(item); return true; },
+      locateCorrection: (item, target) => { located.push(item); locatedTargets.push(target); return true; },
     },
   }, {
     ...globals, defineContentScript: value => value, location,
@@ -185,7 +187,7 @@ export function contentHarness(h, blocks = ['intro', 'old text']) {
   });
   const listener = h.browser.message;
   return {
-    renders, located,
+    renders, located, locatedTargets,
     navigate(href) { location.href = href; events.get('wxt:locationchange')(); },
     mutateBody({ marker = false } = {}) {
       onMutation([{ type: 'childList', target: new ElementFixture(), addedNodes: [new ElementFixture(marker)], removedNodes: [] }]);

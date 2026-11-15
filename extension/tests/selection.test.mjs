@@ -107,8 +107,25 @@ test('英文回答页读取唯一 RichText 正文并隔离推荐回答', { skip:
       otherAnswer.innerHTML = '<div class="RichText"><p>Known different answer.</p></div>';
       document.querySelector('main').append(otherAnswer);
       const differentAnswer = exports.readContentBlocks();
+      otherAnswer.remove();
+      const repeated = document.createElement('blockquote');
+      repeated.innerHTML = '<p id="first-repeat">Same code</p><p id="second-repeat">Same code</p>';
+      document.querySelector('#body').append(repeated);
+      const quote = { sourceUrl: document.URL, quote: 'Same code' };
+      const repeatedRuns = exports.readContentRuns().filter(run => run.text === quote.quote);
+      const ambiguousQuote = exports.findCorrectionTarget(quote) === null;
+      const preferred = repeatedRuns[1].target;
+      const preferredId = exports.findCorrectionTarget(quote, document, preferred)?.id;
+      let scrollTop;
+      window.scrollBy = options => { scrollTop = options.top; };
+      const firstLine = preferred.getBoundingClientRect().top;
+      const scrolled = exports.locateCorrection(quote, preferred);
+      const scrolledToPreferred = scrolled && Math.abs(scrollTop + window.innerHeight / 2 - firstLine) < 6;
+      preferred.remove();
+      const staleTarget = exports.findCorrectionTarget(quote, document, preferred) === null;
       document.getElementById('result').textContent = JSON.stringify({
-        blocks, target, selected, rendered, markerCount, afterRender, ambiguous, differentAnswer,
+        blocks, target, selected, rendered, markerCount, afterRender, ambiguous, differentAnswer, ambiguousQuote, preferredId,
+        scrolledToPreferred, staleTarget,
       });
       </script>`);
     const run = spawnSync(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-networking',
@@ -130,6 +147,10 @@ test('英文回答页读取唯一 RichText 正文并隔离推荐回答', { skip:
     assert.deepEqual(result.afterRender, result.blocks);
     assert.deepEqual(result.ambiguous, []);
     assert.deepEqual(result.differentAnswer, []);
+    assert.equal(result.ambiguousQuote, true);
+    assert.equal(result.preferredId, 'second-repeat');
+    assert.equal(result.scrolledToPreferred, true);
+    assert.equal(result.staleTarget, true);
   } finally {
     assert.ok(directory.startsWith(prefix));
     rmSync(directory, { recursive: true, force: true });

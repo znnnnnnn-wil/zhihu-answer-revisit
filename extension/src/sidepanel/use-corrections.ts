@@ -1,4 +1,4 @@
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { browser } from 'wxt/browser';
 import { correctionKey, groupCorrections } from '../corrections';
 import { sendApiMessage, sendPageMessage } from '../messaging';
@@ -9,6 +9,7 @@ export function useCorrections(session: PageSession, client = browser) {
   const shared = ref<SharedCorrection[]>([]);
   const selectedCorrection = ref<SharedCorrection | null>(null);
   const locationError = ref('');
+  const unlocatedFinding = shallowRef<Finding>();
   const connection = ref('');
   const sharing = ref<number | null>(null);
   const sharedGroups = computed(() => groupCorrections(shared.value));
@@ -26,6 +27,7 @@ export function useCorrections(session: PageSession, client = browser) {
   function showCorrection(correction: SharedCorrection) {
     locationRequest++;
     locationError.value = '';
+    unlocatedFinding.value = undefined;
     selectedCorrection.value = correction;
   }
 
@@ -38,6 +40,21 @@ export function useCorrections(session: PageSession, client = browser) {
       url: snapshot.url, serviceUrl: snapshot.serviceUrl, correction }, client).catch(() => null);
     if (!result?.located && run === locationRequest && session.isCurrent(snapshot) && selectedCorrection.value?.id === correction.id) {
       locationError.value = '暂时无法定位原文。请展开正文或刷新后重试。';
+    }
+  }
+
+  async function locateFinding(finding: Finding) {
+    const snapshot = session.capture();
+    const checkId = session.checkId.value;
+    if (!snapshot || !checkId) return;
+    const run = ++locationRequest;
+    unlocatedFinding.value = undefined;
+    const result = await sendPageMessage(snapshot.tabId, { type: 'locate-finding',
+      url: snapshot.url, serviceUrl: snapshot.serviceUrl, checkId,
+      segmentId: finding.segmentId, quote: finding.quote }, client).catch(() => null);
+    if (!result?.located && run === locationRequest && session.isAnalysisCurrent(snapshot)
+      && session.checkId.value === checkId) {
+      unlocatedFinding.value = finding;
     }
   }
 
@@ -145,10 +162,12 @@ export function useCorrections(session: PageSession, client = browser) {
     shared.value = [];
     selectedCorrection.value = null;
     locationError.value = '';
+    unlocatedFinding.value = undefined;
     connection.value = '';
     sharing.value = null;
   });
   session.onAnalysisStart(() => { selectedCorrection.value = null; });
+  watch(session.checkId, () => { unlocatedFinding.value = undefined; });
   session.onPageLoaded(refreshCorrections);
   watch(selectedCorrection, correction => {
     if (correction) window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -156,6 +175,6 @@ export function useCorrections(session: PageSession, client = browser) {
   onMounted(() => client.storage.onChanged.addListener(onStorageChanged));
   onUnmounted(() => client.storage.onChanged.removeListener(onStorageChanged));
 
-  return { shared, selectedCorrection, locationError, connection, sharing, sharedGroups, sharedFindings, visibleFindings,
-    selectSharedCorrection, share, withdraw };
+  return { shared, selectedCorrection, locationError, unlocatedFinding, connection, sharing, sharedGroups,
+    sharedFindings, visibleFindings, selectSharedCorrection, locateFinding, share, withdraw };
 }
