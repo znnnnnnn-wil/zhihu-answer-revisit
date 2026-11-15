@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { correction, finding, url, load, harness, view } from './helpers/runtime.mjs';
+import { A, correction, defer, finding, flush, url, load, harness, view } from './helpers/runtime.mjs';
 
 const { correctionKey, groupCorrections } = load('src/corrections.ts');
 
@@ -53,3 +53,47 @@ test('共享后只显示已有勘误，部分撤回失败时保留剩余本人�
   assert.equal(state.visibleFindings.value.length, 1);
   assert.equal(state.sharing.value, null);
 });
+
+for (const [operation, name] of [['share', '分享'], ['withdraw', '撤回']]) {
+  test(`同一页面停止检查后，${name}完成并恢复按钮`, async () => {
+    const h = harness();
+    const pending = defer();
+    const mine = { ...correction, canWithdraw: true };
+    let rows = operation === 'withdraw' ? [mine] : [];
+    let phase = 'completed';
+    const sendToTab = h.browser.tabs.sendMessage;
+    h.browser.tabs.sendMessage = async (tabId, message) => {
+      if (message.type === 'check-state') {
+        return { url, serviceUrl: A, run: 1, state: { phase, findings: [finding] } };
+      }
+      if (message.type === 'stop-check') {
+        phase = 'stopped';
+        return { stopped: true };
+      }
+      if (message.type === 'filter-corrections') return message.corrections;
+      return sendToTab(tabId, message);
+    };
+    h.browser.runtime.sendMessage = async message => {
+      if (message.type !== operation) return { corrections: rows };
+      await pending.promise;
+      rows = operation === 'share' ? [mine] : [];
+      return operation === 'share' ? { correction: mine } : { withdrawn: true };
+    };
+    const panel = await view('entrypoints/sidepanel/App.vue', h);
+    const saving = operation === 'share' ? panel.share(0, finding) : panel.withdraw([mine.id]);
+    assert.notEqual(panel.sharing.value, null);
+
+    phase = 'checking';
+    h.events.updated.emit(1, { status: 'complete' });
+    await flush();
+    assert.equal(panel.busy.value, true);
+    await panel.stopAnalysis();
+
+    pending.resolve();
+    await saving;
+    assert.equal(panel.busy.value, false);
+    assert.equal(panel.sharing.value, null);
+    assert.match(panel.status.value, operation === 'share' ? /已共享/ : /已撤回/);
+    assert.deepEqual(Array.from(panel.shared.value, item => item.id), rows.map(item => item.id));
+  });
+}

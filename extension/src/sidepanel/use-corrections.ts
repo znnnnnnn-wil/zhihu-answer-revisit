@@ -77,7 +77,7 @@ export function useCorrections(session: PageSession, client = browser) {
   async function share(index: number, finding: Finding) {
     const snapshot = session.capture();
     if (!snapshot || sharing.value !== null) return;
-    const current = () => session.isAnalysisCurrent(snapshot);
+    const current = () => session.isCurrent(snapshot);
     sharing.value = index;
     try {
       const result = await sendApiMessage({ type: 'share', serviceUrl: snapshot.serviceUrl,
@@ -100,7 +100,7 @@ export function useCorrections(session: PageSession, client = browser) {
   async function withdraw(ids: string[]) {
     const snapshot = session.capture();
     if (!snapshot || session.busy.value || sharing.value !== null) return;
-    const current = () => session.isAnalysisCurrent(snapshot);
+    const current = () => session.isCurrent(snapshot);
     sharing.value = -1;
     try {
       for (const id of ids) {
