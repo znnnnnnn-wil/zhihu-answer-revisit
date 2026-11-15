@@ -61,8 +61,8 @@ test('版本提醒仅在当前侧栏卡片提示定位失败', async () => {
   assert.equal(panel.unlocatedFinding.value, undefined);
 });
 
-test('同原句合并卡片保留本人撤回 ID，已复现优先且不同回答独立', () => {
-  const mine = { ...correction, id: 'mine', canWithdraw: true, affectedVersions: 'Python >= 3.10' };
+test('同一勘误合并卡片保留本人撤回 ID，已复现优先且不同回答独立', () => {
+  const mine = { ...correction, id: 'mine', canWithdraw: true };
   const seed = { ...correction, id: 'seed', verificationStatus: 'reproduced' };
   const duplicate = { ...mine, id: 'mine-2', quote: ' old\n text ' };
   const otherArticle = { ...seed, id: 'other', sourceUrl: 'https://zhuanlan.zhihu.com/p/456' };
@@ -71,6 +71,12 @@ test('同原句合并卡片保留本人撤回 ID，已复现优先且不同回�
   assert.equal(groups[0].correction.id, 'seed');
   assert.equal(groups[0].withdrawIds.join(','), 'mine,mine-2');
   assert.equal(correctionKey(seed), correctionKey({ ...seed, sourceUrl: 'https://www.zhihu.com/en/article/123' }));
+});
+
+test('同一原句的不同原因、版本、改法或依据分别展示', () => {
+  const variants = ['summary', 'affectedVersions', 'suggestion', 'evidenceUrl']
+    .map((field, index) => ({ ...correction, id: String(index), [field]: 'different' }));
+  assert.equal(groupCorrections([correction, ...variants]).length, 5);
 });
 
 test('共享后只显示已有勘误，部分撤回失败时保留剩余本人记录', async () => {

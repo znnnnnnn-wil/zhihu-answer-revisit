@@ -17,7 +17,7 @@ const {
   useSelectedText, diagnose,
 } = useDiagnosis(session);
 const {
-  shared, selectedCorrection, locationError, unlocatedFinding, connection, sharing, sharedGroups, sharedFindings, visibleFindings,
+  shared, selectedCorrection, locationError, unlocatedFinding, connection, sharing, sharedGroups, sharedFindings, visibleFindings, visibleFindingCards,
   selectSharedCorrection, locateFinding, share, withdraw,
 } = useCorrections(session);
 
@@ -85,19 +85,25 @@ function onFindingCardClick(finding: Finding) {
         </div>
       </details>
 
-      <section v-if="visibleFindings.length">
+      <section v-if="visibleFindingCards.length">
         <h2>版本提醒</h2>
-        <article v-for="{ item, index } in visibleFindings" :key="item.segmentId + ':' + index"
-          class="card finding-card" @click="onFindingCardClick(item)">
-          <button class="item link finding-title" type="button" :aria-label="'定位原文：' + item.summary"
-            title="定位原文" @click.stop="locateFinding(item)"><strong>{{ item.summary }}</strong></button>
-          <blockquote>{{ item.quote }}</blockquote>
-          <p class="versions">受影响版本 · {{ item.affectedVersions }}</p>
-          <p class="field-label">修改建议</p>
-          <pre>{{ item.suggestion }}</pre>
-          <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
-          <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
-          <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click.stop="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
+        <article v-for="card in visibleFindingCards" :key="card.id"
+          class="card finding-card" @click="onFindingCardClick(card.members[0]!.item)">
+          <button class="item link finding-title" type="button" :aria-label="'定位原文：' + card.summary"
+            title="定位原文" @click.stop="locateFinding(card.members[0]!.item)"><strong>{{ card.summary }}</strong></button>
+          <p class="versions">受影响版本 · {{ card.affectedVersions }}</p>
+          <p v-if="card.members.length > 1" class="field-label">同一问题涉及 {{ card.members.length }} 处原文</p>
+          <div v-for="({ item, index }, position) in card.members" :key="item.id ?? index"
+            class="finding-member" @click.stop="onFindingCardClick(item)">
+            <button v-if="card.members.length > 1" class="link member-location" type="button"
+              @click.stop="locateFinding(item)">定位原文 {{ position + 1 }}</button>
+            <blockquote>{{ item.quote }}</blockquote>
+            <p class="field-label">修改建议</p>
+            <pre>{{ item.suggestion }}</pre>
+            <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
+            <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
+            <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click.stop="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
+          </div>
         </article>
       </section>
       <section v-if="shared.length">
@@ -163,4 +169,6 @@ a { color: #1c57ca; font-size: 12px; }
 .finding-title { color: inherit; background: transparent; }
 .finding-title:hover { color: #1c57ca; background: transparent; }
 .finding-location-error { margin-top: 8px; }
+.finding-member + .finding-member { border-top: 1px solid #e0e7f1; margin-top: 12px; padding-top: 12px; }
+.member-location { font-size: 12px; }
 </style>

@@ -23,6 +23,7 @@ export interface PageContent {
 }
 
 export interface Finding {
+  id?: string;
   segmentId: string;
   quote: string;
   summary: string;
@@ -33,7 +34,16 @@ export interface Finding {
 
 export interface AnalysisResult {
   findings: Finding[];
+  groups?: IssueGroup[];
   message?: string;
+}
+
+export interface IssueGroup {
+  id: string;
+  summary: string;
+  affectedVersions: string;
+  findingIds: string[];
+  citations: { evidenceId: string; quote: string }[];
 }
 
 export type SharedCorrection = Correction & {
@@ -80,6 +90,7 @@ export interface CheckInput extends AnalysisRequest {
 
 export interface CheckState extends AnalysisResult {
   id: string;
+  reviewMessage?: string | null;
   phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';
   message: string;
   checked: number;
