@@ -9,6 +9,7 @@ const answerSelector = '.AnswerItem, [data-answer-id], [itemtype$="/Answer"]';
 const articleBodySelector = '.Post-RichText, .Post-RichTextContainer, .Post-Main .RichText, article .RichText, [itemprop="articleBody"]';
 const answerBodySelector = '.RichContent-inner .RichText, .RichText, [itemprop="text"]';
 const blockSelector = 'pre, p, li, blockquote, h2, h3, h4, table';
+const tableLayoutSelector = 'table, thead, tbody, tfoot, tr';
 const excludedSelector = [
   'nav', 'footer', '[role="navigation"]', 'aside', 'button', '[role="button"]',
   '.ContentItem-actions', '.CommentList', '.Comments-container', '.CommentItem',
@@ -88,12 +89,53 @@ function normalizeQuote(value: string): string {
   return value.normalize('NFC').replace(/\s+/g, ' ').trim();
 }
 
-function blockText(block: HTMLElement): string {
-  if (!block.querySelector(excludedSelector + ', br')) return normalizeQuote(block.textContent ?? '');
-  const copy = block.cloneNode(true) as HTMLElement;
-  copy.querySelectorAll(excludedSelector).forEach((node) => node.remove());
-  copy.querySelectorAll('br').forEach(node => node.replaceWith(block.ownerDocument.createTextNode('\n')));
-  return normalizeQuote(copy.textContent ?? '');
+function walkBlockText(
+  block: HTMLElement,
+  append: (value: string, node?: Text) => void,
+  boundary: (element?: HTMLElement) => void,
+  separateTables = true,
+) {
+  function visit(node: Node, insideTable: boolean) {
+    if (node.nodeType === 3) {
+      const text = node as Text;
+      if (!insideTable || text.data.trim() || !text.parentElement?.matches(tableLayoutSelector)) {
+        append(text.data, text);
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const element = node as HTMLElement;
+    if (element.matches(excludedSelector)) {
+      if (!insideTable) boundary();
+      return;
+    }
+    if (element.tagName === 'BR') {
+      append('\n');
+      return;
+    }
+
+    const isBlock = element.matches(blockSelector);
+    const table = insideTable || (separateTables && element.tagName === 'TABLE');
+    if (isBlock) {
+      if (!insideTable) boundary(element);
+      else if (element.previousSibling) append('\n');
+    }
+    for (const child of element.childNodes) visit(child, table);
+    if (isBlock) {
+      if (!insideTable) boundary(element);
+      else if (element.nextSibling) append('\n');
+    }
+    if (table && element.tagName === 'TR') append('\n');
+    if (table && element.matches('td, th') && element.nextElementSibling?.matches('td, th')) append('\t');
+  }
+
+  visit(block, false);
+}
+
+function blockText(block: HTMLElement, separateTables = true): string {
+  let text = '';
+  walkBlockText(block, value => { text += value; }, () => {}, separateTables);
+  return normalizeQuote(text);
 }
 
 function contentBlocks(root: Document, source: Source): HTMLElement[] {
@@ -149,27 +191,7 @@ export function readContentBlocks(root: Document = document): string[] {
       if (text.trim()) runs.push(text.trim());
       text = '';
     }
-    function visit(node: Node) {
-      if (node.nodeType === 3) {
-        text += node.textContent ?? '';
-        return;
-      }
-      if (node.nodeType !== 1) return;
-      const element = node as HTMLElement;
-      if (element.matches(excludedSelector)) {
-        flush();
-        return;
-      }
-      if (element.tagName === 'BR') {
-        text += '\n';
-        return;
-      }
-      const boundary = element.matches(blockSelector);
-      if (boundary) flush();
-      for (const child of element.childNodes) visit(child);
-      if (boundary) flush();
-    }
-    visit(block);
+    walkBlockText(block, value => { text += value; }, flush);
     flush();
   }
   return runs;
@@ -179,7 +201,12 @@ export function findCorrectionTarget(correction: Correction, root: Document = do
   const source = parseSource(correction.sourceUrl);
   const quote = normalizeQuote(correction.quote);
   if (!source || !quote) return null;
-  const matches = contentBlocks(root, source).filter((block) => blockText(block).includes(quote));
+  const blocks = contentBlocks(root, source);
+  let matches = blocks.filter(block => blockText(block).includes(quote));
+  if (!matches.length) {
+    // Older shared quotes can contain concatenated table cells.
+    matches = blocks.filter(block => block.tagName === 'TABLE' && blockText(block, false).includes(quote));
+  }
   const closest = matches.filter((block) => !matches.some((other) => other !== block && block.contains(other)));
   return closest.length === 1 ? closest[0] ?? null : null;
 }
@@ -224,31 +251,18 @@ function findQuoteRange(block: HTMLElement, quote: string): Range | null {
     spans = [];
   }
 
-  function visit(node: Node) {
-    if (node.nodeType === 3) {
-      const value = (node as Text).data;
-      spans.push({ node: node as Text, start: text.length, end: text.length + value.length });
+  function scan(separateTables: boolean) {
+    walkBlockText(block, (value, node) => {
+      if (node) spans.push({ node, start: text.length, end: text.length + value.length });
       text += value;
-      return;
-    }
-    if (node.nodeType !== 1) return;
-    const element = node as HTMLElement;
-    if (element.matches(excludedSelector)) {
-      finishRun();
-      return;
-    }
-    if (element.tagName === 'BR') {
-      text += '\n';
-      return;
-    }
-    const boundary = element !== block && element.matches(blockSelector);
-    if (boundary) finishRun();
-    for (const child of element.childNodes) visit(child);
-    if (boundary) finishRun();
+    }, element => {
+      if (element !== block) finishRun();
+    }, separateTables);
+    finishRun();
   }
 
-  visit(block);
-  finishRun();
+  scan(true);
+  if (!match && !ambiguous && block.tagName === 'TABLE') scan(false);
   return ambiguous ? null : match;
 }
 
