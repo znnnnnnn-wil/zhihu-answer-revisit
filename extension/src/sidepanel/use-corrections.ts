@@ -88,8 +88,12 @@ export function useCorrections(session: PageSession, client = browser) {
       if (result.error !== undefined) { session.status.value = result.error; return; }
       shared.value = [...shared.value.filter(item => item.id !== result.correction.id), result.correction];
       session.status.value = '已共享这条勘误。';
-      await sendPageMessage(snapshot.tabId, { type: 'refresh-corrections' }, client);
-      if (current()) await session.refresh();
+      try {
+        await sendPageMessage(snapshot.tabId, { type: 'refresh-corrections' }, client);
+        if (current()) await session.refresh();
+      } catch {
+        if (current()) session.status.value = '已共享这条勘误。刷新文章后可查看最新标记。';
+      }
     } catch {
       if (current()) session.status.value = '共享请求未完成，请检查后端连接。';
     } finally {
