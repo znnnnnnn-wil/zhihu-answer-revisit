@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend import checks, llm
+from backend import checks, llm, workflow
 from backend.main import create_app
 from backend.analysis import AnalysisResponse, Finding, analyze_segments
 
@@ -32,7 +32,9 @@ class CheckTests(unittest.TestCase):
         stack.enter_context(patch.dict(llm.os.environ, {
             "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture", "ZHIHU_LLM_MODEL": "fixture"}))
         self.classify = stack.enter_context(patch.object(llm, "complete_json", return_value={"isTutorial": True}))
-        self.analyze = stack.enter_context(patch.object(checks, "analyze_segments", return_value=AnalysisResponse(message="覆盖说明")))
+        self.analyze = stack.enter_context(patch.object(workflow, "analyze_segments", return_value=AnalysisResponse(message="覆盖说明")))
+        researcher = stack.enter_context(patch.object(workflow, "ResearchAgent"))
+        researcher.return_value.collect.side_effect = lambda _segments, seeds, **_context: seeds
         self.directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.app = create_app(Path(self.directory) / "checks.sqlite3")
         self.client = stack.enter_context(TestClient(self.app))
@@ -254,7 +256,7 @@ class CheckLifecycleTests(unittest.TestCase):
             closing.set()
             return original_shutdown(**kwargs)
         with patch.object(checks, "_is_tutorial", side_effect=classify) as classifier, \
-             patch.object(checks, "analyze_segments") as analyze, \
+             patch.object(workflow, "analyze_segments") as analyze, \
              patch.object(manager._executor, "shutdown", side_effect=shutdown) as close_pool:
             with ThreadPoolExecutor(max_workers=1) as closer:
                 try:
