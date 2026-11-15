@@ -77,7 +77,11 @@ function contentScopes(root: Document, source: Source): HTMLElement[] {
   if (answers.length || !new URL(root.URL).pathname.startsWith('/en/')) return [];
   const publicArticles = Array.from(root.querySelectorAll<HTMLElement>('main article, article[role="article"]'))
     .filter((scope) => !scope.closest(excludedSelector));
-  return publicArticles.length === 1 ? publicArticles : [];
+  if (publicArticles.length) return publicArticles.length === 1 ? publicArticles : [];
+
+  const publicBodies = Array.from(root.querySelectorAll<HTMLElement>('main .RichText'))
+    .filter((scope) => !scope.closest(excludedSelector) && !scope.parentElement?.closest('.RichText'));
+  return publicBodies.length === 1 ? publicBodies : [];
 }
 
 function normalizeQuote(value: string): string {
