@@ -92,18 +92,39 @@ function onFindingCardClick(finding: Finding) {
           <button class="item link finding-title" type="button" :aria-label="'定位原文：' + card.summary"
             title="定位原文" @click.stop="locateFinding(card.members[0]!.item)"><strong>{{ card.summary }}</strong></button>
           <p class="versions">受影响版本 · {{ card.affectedVersions }}</p>
-          <p v-if="card.members.length > 1" class="field-label">同一问题涉及 {{ card.members.length }} 处原文</p>
-          <div v-for="({ item, index }, position) in card.members" :key="item.id ?? index"
-            class="finding-member" @click.stop="onFindingCardClick(item)">
-            <button v-if="card.members.length > 1" class="link member-location" type="button"
-              @click.stop="locateFinding(item)">定位原文 {{ position + 1 }}</button>
-            <blockquote>{{ item.quote }}</blockquote>
+          <template v-if="card.grouped && card.suggestion">
             <p class="field-label">修改建议</p>
-            <pre>{{ item.suggestion }}</pre>
-            <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
-            <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
-            <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click.stop="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
+            <pre class="group-suggestion">{{ card.suggestion }}</pre>
+          </template>
+          <div v-if="card.grouped && card.evidenceLinks?.length" class="group-sources">
+            <a v-for="(link, index) in card.evidenceLinks" :key="link" :href="link"
+              target="_blank" rel="noopener noreferrer" @click.stop>参考来源{{ card.evidenceLinks.length > 1 ? ` ${index + 1}` : '' }} ↗</a>
           </div>
+          <p v-if="card.grouped && card.members.some(({ item }) => unlocatedFinding === item)"
+            class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
+          <component :is="card.grouped ? 'details' : 'div'" :class="{ 'finding-locations': card.grouped }"
+            @click.stop>
+            <summary v-if="card.grouped">查看 {{ card.members.length }} 处原文{{ card.suggestion ? '' : '与改法' }}</summary>
+            <div v-for="({ item, index }, position) in card.members" :key="item.id ?? index"
+              class="finding-member" @click.stop="onFindingCardClick(item)">
+              <button v-if="card.grouped" class="link member-location" type="button"
+                @click.stop="locateFinding(item)">定位原文 {{ position + 1 }}</button>
+              <blockquote>{{ item.quote }}</blockquote>
+              <template v-if="!card.suggestion">
+                <p class="field-label">修改建议</p>
+                <pre>{{ item.suggestion }}</pre>
+              </template>
+              <p v-if="!card.grouped && unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
+              <a v-if="!card.grouped && safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
+              <component :is="card.suggestion ? 'details' : 'div'" :class="{ 'finding-share-preview': card.suggestion }" @click.stop>
+                <template v-if="card.suggestion">
+                  <summary>查看并分享这处改法</summary>
+                  <pre>{{ item.suggestion }}</pre>
+                </template>
+                <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click.stop="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
+              </component>
+            </div>
+          </component>
         </article>
       </section>
       <section v-if="shared.length">
@@ -169,6 +190,12 @@ a { color: #1c57ca; font-size: 12px; }
 .finding-title { color: inherit; background: transparent; }
 .finding-title:hover { color: #1c57ca; background: transparent; }
 .finding-location-error { margin-top: 8px; }
+.group-sources { display: flex; gap: 12px; flex-wrap: wrap; }
+.finding-locations { border: 0; border-top: 1px solid #e0e7f1; border-radius: 0; margin: 10px 0 0; padding: 9px 0 0; cursor: default; }
+.finding-locations > summary { color: #234f91; font-size: 12px; }
+.finding-locations[open] > summary { margin-bottom: 10px; }
+.finding-share-preview { border: 0; margin: 8px 0 0; padding: 0; cursor: default; }
+.finding-share-preview > summary { color: #234f91; font-size: 12px; }
 .finding-member + .finding-member { border-top: 1px solid #e0e7f1; margin-top: 12px; padding-top: 12px; }
 .member-location { font-size: 12px; }
 </style>

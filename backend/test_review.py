@@ -58,6 +58,20 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.validate([group(["F1", "F1"])]), [])
         self.assertEqual(self.validate([group(), group(["F2", "F3"])]), [])
 
+    def test_valid_group_suggestion_is_trimmed_without_replacing_member_suggestions(self):
+        original_suggestions = [item.suggestion for item in self.findings]
+        groups = self.validate([group(suggestion=" \n PC 1.8 起，等待 6 秒后再使用冲刺。  ")])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].suggestion, "PC 1.8 起，等待 6 秒后再使用冲刺。")
+        self.assertEqual([item.suggestion for item in self.findings], original_suggestions)
+
+    def test_optional_invalid_suggestion_does_not_discard_a_valid_group(self):
+        for suggestion in (None, " \n ", [], {"fix": "等待 6 秒"}, 42, "x" * 2501):
+            with self.subTest(suggestion_type=type(suggestion)):
+                groups = self.validate([group(suggestion=suggestion)])
+                self.assertEqual(len(groups), 1)
+                self.assertIsNone(groups[0].suggestion)
+
     def test_only_fetched_text_can_establish_group(self):
         for origin in ("provided", "builtin", "search"):
             with self.subTest(origin=origin):

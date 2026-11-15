@@ -3,11 +3,11 @@
 from collections import Counter
 import json
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import llm
 from .analysis import Finding, Segment
-from .grounding import EvidenceCitation, EvidenceRecord, IssueGroup, identity, quote_exists
+from .grounding import EvidenceCitation, EvidenceRecord, GroupSuggestion, IssueGroup, identity, quote_exists
 
 
 class GroupProposal(BaseModel):
@@ -18,8 +18,18 @@ class GroupProposal(BaseModel):
     scope: str = Field(min_length=1, max_length=500)
     summary: str = Field(min_length=1, max_length=1000)
     affectedVersions: str = Field(min_length=1, max_length=200)
+    suggestion: GroupSuggestion | None = None
     findingIds: list[str] = Field(min_length=2, max_length=80)
     citations: list[EvidenceCitation] = Field(min_length=1, max_length=8)
+
+    @field_validator("suggestion", mode="wrap")
+    @classmethod
+    def discard_invalid_suggestion(cls, value, handler):
+        try:
+            return handler(value)
+        except ValidationError:
+            # A malformed summary of the fixes does not invalidate the grouping.
+            return None
 
 
 class ReviewFollowup(BaseModel):
@@ -44,6 +54,9 @@ REVIEW_PROMPT = """你是独立复核员，检查旧内容的提醒能否由同�
 每组至少两个提醒，只归并能确认由同一项具体变化造成的提醒。原文位置和每处改法
 保持独立；不要改写或删除提醒，不必为单例建立组。同一处原文可能有两个独立问题。
 每组填写subject(对象)、aspect(变化属性)、change(具体前后变化)、scope(适用范围)。
+summary 用简体中文简述问题。suggestion 用简体中文汇总该组的一份解决办法，合并重复步骤，
+保留不同输入、环境或操作需要的具体写法和适用条件。依据成员已有建议、原文和已核对的来源，
+不要引入无依据的步骤。无法可靠汇总时填 null，保留原文位置和各处建议。
 必须使用origin=fetched的服务端来源正文支持结论，citations逐字引用其excerpt里的
 最短充分原句，并结合版本标题与上下文判断是否支持结论；不能把引用确实存在当作
 已证明结论。origin为provided/builtin/search的材料只能提供线索，不能充当官方原文。
@@ -51,7 +64,7 @@ REVIEW_PROMPT = """你是独立复核员，检查旧内容的提醒能否由同�
 如缺少平台、版本、对象或来源正文，可在followups提出最多两项具体补查请求；指定
 需要补证的findingIds、query、hosts和reason，不能创造已检索到的资料。
 只返回JSON：{"groups":[{"subject":"...","aspect":"...","change":"...",
-"scope":"...","summary":"...","affectedVersions":"...","findingIds":["...","..."],
+"scope":"...","summary":"...","affectedVersions":"...","suggestion":"...","findingIds":["...","..."],
 "citations":[{"evidenceId":"...","quote":"..."}]}],
 "followups":[{"findingIds":["..."],"query":"...","hosts":["..."],"reason":"..."}]}。
 没有可确定的分组或补查项时返回对应空数组。"""
@@ -101,5 +114,5 @@ def validate_groups(
         # 每次任务局部生成身份，不需要维护预登记的领域规则。
         group_id = identity("g-", sorted(members))
         groups.append(IssueGroup(id=group_id, summary=group.summary, affectedVersions=group.affectedVersions,
-                                 findingIds=members, citations=group.citations))
+                                 suggestion=group.suggestion, findingIds=members, citations=group.citations))
     return groups

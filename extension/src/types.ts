@@ -42,6 +42,7 @@ export interface IssueGroup {
   id: string;
   summary: string;
   affectedVersions: string;
+  suggestion?: string | null;
   findingIds: string[];
   citations: { evidenceId: string; quote: string }[];
 }
