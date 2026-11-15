@@ -104,6 +104,32 @@ class CheckTests(unittest.TestCase):
         self.assertEqual([row["segmentId"] for row in state["findings"]], ["24"])
         self.classify.assert_called_once()
 
+    def test_pandas_references_do_not_hide_later_pydantic_context(self):
+        data = payload(count=25, text="A paragraph between code samples.", automatic=False)
+        for index in range(9):
+            data["segments"][index]["text"] = f"DataFrame example {index} " + "x" * 495
+        data["segments"][23]["text"] = "from pydantic import BaseSettings"
+        quote = "class AppSettings(BaseSettings): pass"
+        data["segments"][24]["text"] = quote
+        self.analyze.side_effect = analyze_segments
+
+        def model(_base, _key, _name, _prompt, request, **_options):
+            if len(request["segments"]) > 1:
+                return {"findings": []}
+            self.assertIn("from pydantic import BaseSettings", request["articleContext"])
+            evidence = request["evidence"][0]
+            self.assertIn("basesettings-has-moved", evidence["url"])
+            return {"findings": [finding("24").model_dump(mode="json") | {
+                "quote": quote,
+                "evidenceUrl": evidence["url"],
+            }]}
+
+        self.classify.side_effect = model
+        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": ""}):
+            state = self.start(data)
+        self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
+        self.assertEqual([row["quote"] for row in state["findings"]], [quote])
+
     def test_owner_scopes_automatic_reuse_and_validates_header(self):
         first = self.start(payload(), "a" * 32)
         self.assertEqual(first["id"], self.start(payload(), "a" * 32)["id"])
