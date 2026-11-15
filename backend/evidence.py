@@ -35,24 +35,34 @@ PANDAS_APPEND_URL = "https://pandas.pydata.org/docs/whatsnew/v2.0.0.html#removal
 LEGACY_PANDAS_APPEND_URL = "https://pandas.pydata.org/pandas-docs/version/2.0.0/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
 
 
-def known_evidence(text: str) -> list[Evidence]:
+def article_library_context(text: str) -> str:
+    """Collect a bounded excerpt of library references for checks split into batches."""
+    references = {}
+    for line in text.splitlines():
+        if re.search(r"\b(?:pandas|DataFrame|pydantic|BaseModel)\b", line, re.IGNORECASE):
+            references.setdefault(line.strip()[:500], None)
+    return "\n".join(references)[:4000]
+
+
+def known_evidence(text: str, *, library_context: str = "") -> list[Evidence]:
+    library_text = text + "\n" + library_context
     evidence = []
     if "collections.Iterable" in text or re.search(r"from\s+collections\s+import[^\n]*\bIterable\b", text):
         evidence.append(Evidence(
             url="https://docs.python.org/3.10/whatsnew/3.10.html#removed",
             excerpt="Python 3.10 removed deprecated aliases to Collections Abstract Base Classes from the collections module. Iterable is available as collections.abc.Iterable. This establishes a version boundary, not whether an entire tutorial has been executed.",
         ))
-    if "pydantic" in text.lower() and "BaseSettings" in text:
+    if "pydantic" in library_text.lower() and "BaseSettings" in text:
         evidence.append(Evidence(
             url="https://docs.pydantic.dev/2.0/migration/#basesettings-has-moved-to-pydantic-settings",
             excerpt="Pydantic V2 moved BaseSettings to the separate pydantic-settings package. Native V2 code imports BaseSettings from pydantic_settings after installing pydantic-settings. Pydantic V1 code, including its compatibility namespace, has different import requirements.",
         ))
-    if ("pydantic" in text.lower() or "BaseModel" in text) and re.search(r"\.dict\s*\(", text):
+    if ("pydantic" in library_text.lower() or "BaseModel" in library_text) and re.search(r"\.dict\s*\(", text):
         evidence.append(Evidence(
             url="https://docs.pydantic.dev/2.0/migration/#changes-to-pydanticbasemodel",
             excerpt="Pydantic V2 renames the BaseModel dict() method to model_dump(). The old method remains available with a deprecation warning. Deprecation alone does not prove the old method fails to run. Pydantic V1 supports dict().",
         ))
-    if ("pandas" in text.lower() or "DataFrame" in text) and re.search(r"\.append\s*\(", text):
+    if ("pandas" in library_text.lower() or "DataFrame" in library_text) and re.search(r"\.append\s*\(", text):
         evidence.append(Evidence(
             url=PANDAS_APPEND_URL,
             excerpt="Pandas 2.0 removed the deprecated Series.append() and DataFrame.append() methods and directs users to concat(). This change applies to pandas objects, while ordinary Python list.append() remains supported. The shape of a Series or DataFrame must be considered when constructing the concat input.",

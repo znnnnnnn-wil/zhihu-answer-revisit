@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from . import llm
 from .analysis import AnalysisRequest, Finding, Segment, analyze_segments
-from .evidence import Evidence
+from .evidence import Evidence, article_library_context
 from .source import ZhihuSource
 
 
@@ -202,11 +202,13 @@ class CheckManager:
                     self._update(identity, phase="skipped", message="这篇文章未识别为操作教程，已跳过自动检查。仍可手动检查。")
                     return
             context = request.model_dump(exclude={"title", "automatic", "omittedCharacters", "segments"})
+            batches = list(_batches(request.segments))
+            library_context = article_library_context("\n".join(segment.text for segment in request.segments)) if len(batches) > 1 else ""
             findings, seen, notes, checked = [], set(), [], 0
-            for batch in _batches(request.segments):
+            for batch in batches:
                 if not self._update(identity, phase="checking", message=f"正在检查第 {checked + 1}–{checked + len(batch)} 段，共 {len(request.segments)} 段…"):
                     return
-                result = analyze_segments(AnalysisRequest(**context, segments=batch))
+                result = analyze_segments(AnalysisRequest(**context, segments=batch), library_context=library_context)
                 if result.message and result.message not in notes:
                     notes.append(result.message)
                 for finding in result.findings:

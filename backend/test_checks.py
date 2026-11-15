@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from backend import checks, llm
 from backend.main import create_app
-from backend.analysis import AnalysisResponse, Finding
+from backend.analysis import AnalysisResponse, Finding, analyze_segments
 
 
 def payload(count=1, text="print(1)", **changes):
@@ -81,6 +81,29 @@ class CheckTests(unittest.TestCase):
                 self.assertLessEqual(len(segments), 24)
                 self.assertLessEqual(sum(len(item.text) for item in segments), 16000)
 
+    def test_later_batch_uses_library_references_from_earlier_body(self):
+        data = payload(count=25, text="A paragraph between code samples.", automatic=False)
+        data["segments"][0]["text"] = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})"
+        data["segments"][-1]["text"] = "df = df.append(other)"
+        self.analyze.side_effect = analyze_segments
+
+        def model(_base, _key, _name, _prompt, request, **_options):
+            self.assertEqual([part["id"] for part in request["segments"]], ["24"])
+            self.assertIn("df = pd.DataFrame", request["articleContext"])
+            evidence = request["evidence"][0]
+            self.assertIn("pandas.pydata.org", evidence["url"])
+            return {"findings": [finding("24").model_dump(mode="json") | {
+                "quote": "df = df.append(other)",
+                "evidenceUrl": evidence["url"],
+            }]}
+
+        self.classify.side_effect = model
+        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": ""}):
+            state = self.start(data)
+        self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
+        self.assertEqual([row["segmentId"] for row in state["findings"]], ["24"])
+        self.classify.assert_called_once()
+
     def test_owner_scopes_automatic_reuse_and_validates_header(self):
         first = self.start(payload(), "a" * 32)
         self.assertEqual(first["id"], self.start(payload(), "a" * 32)["id"])
@@ -109,7 +132,7 @@ class CheckTests(unittest.TestCase):
 
     def test_stop_preserves_finished_batch_and_discards_late_result(self):
         entered, release = Event(), Event()
-        def analyze(request):
+        def analyze(request, **_context):
             if request.segments[0].id == "0":
                 return AnalysisResponse(findings=[finding("0")])
             entered.set()
