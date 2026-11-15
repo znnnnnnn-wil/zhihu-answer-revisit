@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 import json
+import os
 import re
 import time
 from urllib.parse import urlencode, urlsplit
@@ -30,6 +31,15 @@ OFFICIAL_HOSTS = {
     "developer.mozilla.org", "vuejs.org", "react.dev", "docs.pytest.org",
     "flask.palletsprojects.com", "docs.sqlalchemy.org",
 }
+
+
+def trusted_hosts() -> set[str]:
+    """Additional official domains are configured as comma/space separated hostnames."""
+    configured = re.split(r"[,\s]+", os.environ.get("ZHIHU_REFERENCE_HOSTS", ""))
+    return OFFICIAL_HOSTS | {
+        host.lower() for host in configured
+        if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host)
+    }
 
 PANDAS_APPEND_URL = "https://pandas.pydata.org/docs/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
 LEGACY_PANDAS_APPEND_URL = "https://pandas.pydata.org/pandas-docs/version/2.0.0/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
@@ -93,7 +103,7 @@ class TextExtractor(HTMLParser):
 
 
 def search_one(query: SearchQuery, secret: str) -> list[Evidence]:
-    hosts = sorted(set(query.hosts) & OFFICIAL_HOSTS)
+    hosts = sorted(set(query.hosts) & trusted_hosts())
     if not hosts or not query.query.strip():
         return []
     params = urlencode({
@@ -138,7 +148,7 @@ def search_one(query: SearchQuery, secret: str) -> list[Evidence]:
 
 
 def search_evidence(plan: SearchPlan, secret: str) -> tuple[list[Evidence], bool]:
-    queries = [query for query in plan.queries if set(query.hosts) & OFFICIAL_HOSTS]
+    queries = [query for query in plan.queries if set(query.hosts) & trusted_hosts()]
     if not queries:
         return [], False
     evidence = []

@@ -1,0 +1,157 @@
+from email.message import Message
+from http.client import BadStatusLine
+import unittest
+from unittest.mock import patch
+
+from backend import evidence, reference_fetch as fetch
+from backend.evidence import Evidence
+
+
+URL = "https://docs.python.org/3/whatsnew/3.10.html"
+PUBLIC = [(2, 1, 6, "", ("93.184.215.14", 443))]
+Connection = fetch._Connection
+
+
+class Response:
+    def __init__(self, text="Verified source", status=200, mime="text/plain; charset=utf-8", **headers):
+        self.status, self.raw = status, text.encode("utf-8")
+        self.headers = Message()
+        self.headers["Content-Type"] = mime
+        for name, value in headers.items():
+            self.headers[name] = value
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name, default)
+
+    def read(self, size):
+        return self.raw[:size]
+
+
+class ReferenceFetchTests(unittest.TestCase):
+    def setUp(self):
+        self.dns = patch.object(fetch.socket, "getaddrinfo", return_value=PUBLIC).start()
+        self.connection = patch.object(fetch, "_Connection").start()
+        self.addCleanup(patch.stopall)
+        self.connection.return_value.getresponse.return_value = Response()
+
+    def read(self, url=URL, hint=""):
+        return fetch.fetch_reference(Evidence(url=url, excerpt="Untrusted caller statement"), hint)
+
+    def test_uses_downloaded_text_and_fetched_origin(self):
+        result = self.read()
+        self.assertEqual(result.excerpt, "Verified source")
+        self.assertEqual(result.origin, "fetched")
+        self.assertNotIn("Untrusted", result.excerpt)
+        self.assertEqual(self.connection.call_args.args[:2], ("docs.python.org", "93.184.215.14"))
+        self.assertEqual(self.connection.return_value.request.call_args.args[:2],
+                         ("GET", "/3/whatsnew/3.10.html"))
+        self.connection.return_value.close.assert_called_once()
+
+    def test_html_removes_active_content_and_preserves_title_anchor_and_context(self):
+        text = """<title>Version 1.8</title><nav>Links</nav><script>fake evidence</script>
+        <style>hidden</style><p>Other topic</p><h2 id="sprint">Sprint</h2>
+        <p>PC cooldown changed from 10 to 6 seconds.</p><p>Stamina changed to 15.</p>"""
+        self.connection.return_value.getresponse.return_value = Response(text, mime="text/html")
+        excerpt = self.read(URL + "#sprint").excerpt
+        self.assertIn("Version 1.8", excerpt)
+        self.assertIn("Sprint\nPC cooldown changed", excerpt)
+        for removed in ("Links", "fake evidence", "hidden"):
+            self.assertNotIn(removed, excerpt)
+
+    def test_hint_locates_later_paragraph_instead_of_truncating_before_it(self):
+        text = "<title>Release</title><p>" + "Intro " * 700 + "</p><p>Cooldown 10 to 6</p><p>Next</p>"
+        self.connection.return_value.getresponse.return_value = Response(text, mime="text/html")
+        self.assertIn("Cooldown 10 to 6", self.read(hint="Cooldown").excerpt)
+
+    def test_excerpt_length_is_bounded(self):
+        self.connection.return_value.getresponse.return_value = Response("x" * 10000)
+        self.assertLessEqual(len(self.read().excerpt), 3000)
+
+    def test_hint_selects_inside_large_anchor_section_and_preserves_version_heading(self):
+        text = ('<title>Release 1.8</title><h2 id="changes">Changes</h2><p>' + 'Unrelated. ' * 500
+                + '</p><p>Sprint cooldown 10 to 6</p><h2>Other section</h2><p>'
+                + 'Sprint cooldown ' * 300 + '</p>')
+        self.connection.return_value.getresponse.return_value = Response(text, mime="text/html")
+        excerpt = self.read(URL + "#changes", "Sprint cooldown").excerpt
+        self.assertIn("Release 1.8", excerpt)
+        self.assertIn("Changes", excerpt)
+        self.assertIn("Sprint cooldown 10 to 6", excerpt)
+
+    def test_long_single_paragraph_keeps_matching_sentence(self):
+        text = '<p>' + 'Intro ' * 1000 + 'DataFrame.append was removed in 2.0.</p>'
+        self.connection.return_value.getresponse.return_value = Response(text, mime="text/html")
+        self.assertIn("DataFrame.append was removed", self.read(hint="DataFrame.append").excerpt)
+
+    def test_download_size_is_bounded_and_does_not_use_caller_excerpt(self):
+        self.connection.return_value.getresponse.return_value = Response("x" * (fetch.MAX_BYTES + 2))
+        self.assertIsNone(self.read())
+
+    def test_rejects_untrusted_or_invalid_initial_urls_without_network(self):
+        for url in ("http://docs.python.org/a", "https://evil.test/a", "https://user@docs.python.org/a",
+                    "https://docs.python.org:444/a"):
+            with self.subTest(url=url):
+                self.assertIsNone(self.read(url))
+        self.connection.assert_not_called()
+
+    def test_rejects_private_or_mixed_public_private_dns_addresses(self):
+        for addresses in (["127.0.0.1"], ["::1"], ["169.254.169.254"], ["10.0.0.1"],
+                          ["93.184.215.14", "192.168.0.1"]):
+            self.dns.return_value = [(2, 1, 6, "", (address, 443)) for address in addresses]
+            self.assertIsNone(self.read())
+        self.connection.assert_not_called()
+
+    def test_trusted_redirect_is_revalidated_and_uses_final_url(self):
+        self.connection.return_value.getresponse.side_effect = [
+            Response(status=302, Location="https://pandas.pydata.org/release"), Response(),
+        ]
+        self.assertEqual(str(self.read().url), "https://pandas.pydata.org/release")
+        self.assertEqual(self.dns.call_count, 2)
+
+    def test_rejects_redirects_to_untrusted_host_private_ip_or_http(self):
+        for target in ("https://evil.test/a", "http://docs.python.org/a", "https://docs.python.org:8443/a"):
+            self.connection.return_value.getresponse.return_value = Response(status=302, Location=target)
+            self.assertIsNone(self.read())
+        self.connection.return_value.getresponse.return_value = Response(status=302, Location=URL)
+        self.dns.side_effect = [PUBLIC, [(2, 1, 6, "", ("127.0.0.1", 443))]]
+        self.assertIsNone(self.read())
+
+    def test_redirect_loop_is_bounded(self):
+        self.connection.return_value.getresponse.return_value = Response(status=302, Location=URL)
+        self.assertIsNone(self.read())
+        self.assertEqual(self.connection.call_count, 4)
+
+    def test_configured_official_game_domain_is_allowed(self):
+        with patch.dict(evidence.os.environ, {"ZHIHU_REFERENCE_HOSTS": "official.game.test,https://bad.test *.test"}):
+            result = self.read("https://official.game.test/updates/1.8")
+            self.assertEqual(result.origin, "fetched")
+            self.assertNotIn("https://bad.test", evidence.trusted_hosts())
+            self.assertNotIn("*.test", evidence.trusted_hosts())
+
+    def test_connection_pins_validated_ip_and_checks_original_tls_hostname(self):
+        with patch.object(fetch.ssl, "create_default_context") as context, \
+                patch.object(fetch.socket, "create_connection") as connect:
+            connection = Connection("docs.python.org", "93.184.215.14", 3)
+            connection.connect()
+            connect.assert_called_once_with(("93.184.215.14", 443), 3)
+            context.return_value.wrap_socket.assert_called_once_with(
+                connect.return_value, server_hostname="docs.python.org")
+            connection.close()
+
+    def test_network_failure_non_text_empty_and_unsupported_encoding_return_none(self):
+        self.connection.return_value.getresponse.side_effect = BadStatusLine("invalid")
+        self.assertIsNone(self.read())
+        self.connection.return_value.getresponse.side_effect = None
+        for response in (Response(status=404), Response(mime="application/pdf"), Response(""),
+                         Response(mime="text/plain; charset=invalid-charset"),
+                         Response(**{"Content-Encoding": "gzip"})):
+            self.connection.return_value.getresponse.return_value = response
+            self.assertIsNone(self.read())
+
+    def test_expired_budget_returns_none(self):
+        with patch.object(fetch, "monotonic", side_effect=[0, 9]):
+            self.assertIsNone(self.read())
+        self.connection.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
