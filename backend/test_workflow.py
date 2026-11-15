@@ -28,6 +28,7 @@ def finding(segment="0", **changes):
 def decision(findings):
     return ReviewDecision.model_validate({"groups": [{"subject": "冲刺", "aspect": "冷却时间", "change": "10变6",
         "scope": "PC 1.8+", "summary": "PC 1.8 缩短冲刺冷却", "affectedVersions": "PC 1.8+",
+        "suggestion": "PC 1.8 起，等待 6 秒后再使用冲刺。",
         "findingIds": [item.id for item in findings], "citations": [{"evidenceId": "E1", "quote": RECORD.excerpt}]}]})
 
 
@@ -78,6 +79,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(note)
         self.assertEqual(self.review.call_count, 2)
         self.research.collect.assert_called_once()
+
+    def test_exhausted_research_reports_partial_review_only_if_findings_remain(self):
+        self.research.exhausted = True
+        findings = [finding(), finding("24")]
+        self.review.return_value = decision(findings)
+        groups, note = self.flow().finish(findings, [])
+        self.assertEqual(len(groups), 1)
+        self.assertIsNone(note)
+
+        groups, note = self.flow().finish([*findings, finding("25")], [])
+        self.assertEqual(len(groups), 1)
+        self.assertIn("部分提醒未能完成归并复核", note)
 
     def test_invalid_followup_or_repeated_request_cannot_start_unbounded_work(self):
         findings = [finding(), finding("24")]
@@ -177,6 +190,7 @@ class WorkflowRoundTripTests(unittest.TestCase):
                 state = response.json()
         self.assertEqual(state["phase"], "completed")
         self.assertEqual(state["groups"][0]["findingIds"], [item.id for item in findings])
+        self.assertEqual(state["groups"][0]["suggestion"], "PC 1.8 起，等待 6 秒后再使用冲刺。")
         self.assertEqual(len(state["findings"]), 2)
         self.assertEqual(len(calls), 3)
         search.assert_called_once()

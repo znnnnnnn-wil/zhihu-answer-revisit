@@ -59,7 +59,8 @@ class ArticleWorkflow:
                 return [], None
             groups = validate_groups(decision, findings, records)
             note = None
-            if decision.followups or self.research.exhausted:
+            remaining = len(findings) - sum(len(group.findingIds) for group in groups)
+            if decision.followups or (self.research.exhausted and remaining):
                 note = "部分提醒未能完成归并复核，已分别保留。"
             elif not any(item.origin == "fetched" for item in records):
                 note = "未能取得来源正文，提醒暂时分别保留。"

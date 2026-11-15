@@ -20,6 +20,26 @@ test('同一问题只显示一张卡，各处改法与原始分享索引仍独�
   assert.equal(remaining[1].members[0].item.summary, third.summary);
 });
 
+test('统一方案和去重后的来源随问题卡保留，分享一处不改动方案', () => {
+  const suggestion = '把冷却时间改为六秒，并同步更新两处步骤。';
+  const grouped = { ...group, suggestion: ` ${suggestion} ` };
+  for (const hidden of [new Set(), new Set([0])]) {
+    const [card] = findingCards(rows, [grouped], hidden);
+    assert.equal(card.grouped, true);
+    assert.equal(card.suggestion, suggestion);
+    assert.deepEqual([...card.evidenceLinks], [new URL(first.evidenceUrl).href]);
+    assert.equal(card.members.at(-1).item.suggestion, second.suggestion);
+  }
+});
+
+test('旧分组只复用确实相同的改法，存在差异时保留各处方案', () => {
+  const [different] = findingCards(rows, [group]);
+  assert.equal(different.suggestion, '');
+  assert.deepEqual([...different.members].map(({ item }) => item.suggestion), [first.suggestion, second.suggestion]);
+  const [same] = findingCards([first, { ...second, suggestion: first.suggestion }], [group]);
+  assert.equal(same.suggestion, first.suggestion);
+});
+
 test('旧服务和无效、冲突的分组回退独立卡片，不丢失原文', () => {
   assert.equal(findingCards(rows).length, 3);
   for (const groups of [

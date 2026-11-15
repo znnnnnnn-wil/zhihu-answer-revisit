@@ -3,9 +3,9 @@
 from hashlib import sha256
 import json
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
 
 from .evidence import Evidence
 
@@ -23,10 +23,14 @@ class EvidenceCitation(BaseModel):
     quote: str = Field(min_length=1, max_length=2000)
 
 
+GroupSuggestion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)]
+
+
 class IssueGroup(BaseModel):
     id: str = Field(min_length=1, max_length=100)
     summary: str = Field(min_length=1, max_length=1000)
     affectedVersions: str = Field(min_length=1, max_length=200)
+    suggestion: GroupSuggestion | None = None
     findingIds: list[str] = Field(min_length=2, max_length=80)
     citations: list[EvidenceCitation] = Field(min_length=1, max_length=8)
 

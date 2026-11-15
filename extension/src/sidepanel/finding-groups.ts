@@ -1,9 +1,13 @@
 import type { Finding, IssueGroup } from '../types';
+import { safeLink } from './safe-link';
 
 export interface FindingCard {
   id: string;
   summary: string;
   affectedVersions: string;
+  grouped?: boolean;
+  suggestion?: string;
+  evidenceLinks?: string[];
   members: { item: Finding; index: number }[];
 }
 
@@ -37,9 +41,16 @@ export function findingCards(findings: Finding[], groups: IssueGroup[] = [], hid
     if (group) {
       if (shown.has(group)) return;
       shown.add(group);
-      const members = group.findingIds.map(id => byId.get(id)![0]!).sort((a, b) => a - b)
-        .filter(member => !hidden.has(member)).map(member => ({ item: findings[member]!, index: member }));
-      cards.push({ id: 'group:' + group.id, summary: group.summary, affectedVersions: group.affectedVersions, members });
+      const allMembers = group.findingIds.map(id => byId.get(id)![0]!).sort((a, b) => a - b)
+        .map(index => ({ item: findings[index]!, index }));
+      const members = allMembers.filter(({ index }) => !hidden.has(index));
+      const suggestions = new Set(allMembers.map(({ item }) => item.suggestion.trim()));
+      const common = suggestions.size === 1 ? allMembers[0]!.item.suggestion.trim() : '';
+      const suggestion = (typeof group.suggestion === 'string' ? group.suggestion.trim() : '') || common;
+      const evidenceLinks = [...new Set(allMembers.map(({ item }) => safeLink(item.evidenceUrl)))]
+        .filter((link): link is string => Boolean(link));
+      cards.push({ id: 'group:' + group.id, summary: group.summary, affectedVersions: group.affectedVersions,
+        grouped: true, suggestion, evidenceLinks, members });
     } else {
       cards.push({ id: 'finding:' + index, summary: item.summary, affectedVersions: item.affectedVersions, members: [{ item, index }] });
     }
