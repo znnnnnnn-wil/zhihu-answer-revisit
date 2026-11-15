@@ -94,6 +94,69 @@ test('关闭自动检查后仍可手动发起检查', async () => {
   assert.equal(h.calls.find(call => call.type === 'check-create').input.automatic, false);
 });
 
+for (const phase of ['completed', 'skipped', 'checking']) {
+  test(`自动检查状态为 ${phase} 时，正文展开后合并变化并检查最新内容`, async () => {
+    const h = harness();
+    const blocks = ['intro'];
+    const creates = () => h.calls.filter(call => call.type === 'check-create');
+    h.browser.runtime.sendMessage = async message => {
+      h.calls.push(message);
+      if (message.type === 'check-create') {
+        return { id: String(creates().length), phase, findings: [] };
+      }
+      if (message.type === 'check-read') return { id: message.id, phase, findings: [] };
+      return { corrections: [] };
+    };
+    const page = contentHarness(h, blocks);
+    await flush();
+    await page.tick();
+    assert.equal(creates().length, 1);
+
+    page.mutateBody();
+    await page.tick();
+    assert.equal(creates().length, 1);
+
+    blocks.push('expanded code');
+    page.mutateBody({ marker: true });
+    await page.tick();
+    assert.equal(creates().length, 1);
+
+    page.mutateBody();
+    blocks.push('later paragraph');
+    page.mutateBody();
+    await page.tick();
+    assert.equal(creates().length, 2);
+    assert.deepEqual([...creates()[1].input.segments].map(segment => segment.text), blocks);
+    assert.equal(h.calls.some(call => call.type === 'check-stop' && call.id === '1'), phase === 'checking');
+  });
+}
+
+test('手动停止检查或关闭自动检查后，正文变化不会重新启动任务', async () => {
+  for (const stop of ['manual', 'setting']) {
+    const h = harness();
+    const blocks = ['intro'];
+    h.browser.runtime.sendMessage = async message => {
+      h.calls.push(message);
+      if (message.type === 'check-create') return { id: 'task', phase: 'checking', findings: [] };
+      return { corrections: [] };
+    };
+    const page = contentHarness(h, blocks);
+    await flush();
+    await page.tick();
+    if (stop === 'manual') {
+      const { run } = page.send({ type: 'check-state' });
+      page.send({ type: 'stop-check', url, serviceUrl: A, run });
+    } else {
+      h.events.storage.emit({ [config.AUTO_CHECK_KEY]: { newValue: false } }, 'local');
+    }
+    blocks.push('expanded code');
+    page.mutateBody();
+    await page.tick();
+    assert.equal(page.send({ type: 'check-state' }).state.phase, 'stopped');
+    assert.equal(h.calls.filter(call => call.type === 'check-create').length, 1);
+  }
+});
+
 test('切换服务后丢弃晚到的分析、分享和原文标记消息', async () => {
   const h = harness();
   const pending = defer();
