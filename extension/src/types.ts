@@ -98,6 +98,7 @@ export interface CheckInput extends AnalysisRequest {
 export interface CheckState extends AnalysisResult {
   id: string;
   reviewMessage?: string | null;
+  insufficientEvidence?: boolean;
   phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';
   message: string;
   checked: number;

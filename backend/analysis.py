@@ -59,6 +59,7 @@ class AnalysisResponse(BaseModel):
     findings: list[Finding] = Field(default_factory=list, max_length=24)
     message: str | None = None
     evidenceRecords: list[EvidenceRecord] = Field(default_factory=list, exclude=True)
+    insufficientEvidence: bool = Field(default=False, exclude=True)
 
 
 class DiagnosisRequest(ZhihuSource):
@@ -156,7 +157,8 @@ def analyze_segments(request: AnalysisRequest, *, library_context: str = "",
         except (HTTPException, OSError, KeyError, IndexError, TypeError, AttributeError, ValueError):
             coverage = "自动检索暂时不可用，本次按内置迁移依据和补充材料核对。"
     if not records:
-        return AnalysisResponse(message=coverage + " 当前片段缺少可核查的版本依据，暂时无法给出勘误建议。")
+        return AnalysisResponse(message=coverage + " 当前片段缺少可核查的版本依据，暂时无法给出勘误建议。",
+                                insufficientEvidence=True)
 
     payload = request.model_dump(mode="json", exclude={"quote", "evidence"}, exclude_none=True)
     payload["evidence"] = [item.model_dump(mode="json") for item in records.values()]
@@ -179,5 +181,6 @@ def analyze_segments(request: AnalysisRequest, *, library_context: str = "",
         valid_findings.append(finding)
 
     if not valid_findings:
-        return AnalysisResponse(message=coverage + " 当前片段和来源未形成可核查的勘误建议。", evidenceRecords=list(records.values()))
+        return AnalysisResponse(message=coverage + " 当前片段和来源未形成可核查的勘误建议。",
+                                evidenceRecords=list(records.values()), insufficientEvidence=bool(findings))
     return AnalysisResponse(findings=valid_findings, message=coverage, evidenceRecords=list(records.values()))
