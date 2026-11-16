@@ -67,6 +67,7 @@ REVIEW_PROMPT = """你是独立复核员，检查旧内容的提醒能否由同�
 每组至少两个提醒，只归并能确认由同一项具体变化造成的提醒。原文位置和每处改法
 保持独立；不要改写或删除提醒，不必为单例建立组。同一处原文可能有两个独立问题。
 每组填写subject(对象)、aspect(变化属性)、change(具体前后变化)、scope(适用范围)。
+这四项用于识别同一变化，使用官方资料里的对象和属性原名、前后值及明确版本或平台，保持简洁一致。
 summary 用简体中文简述问题。suggestion 用简体中文汇总该组的一份解决办法，合并重复步骤，
 保留不同输入、环境或操作需要的具体写法和适用条件。依据成员已有建议、原文和已核对的来源，
 不要引入无依据的步骤。无法可靠汇总时填 null，保留原文位置和各处建议。
@@ -132,6 +133,11 @@ def validate_groups(
             continue
         # 每次任务局部生成身份，不需要维护预登记的领域规则。
         group_id = identity("g-", sorted(members))
+        change_key = identity("change-", [group.subject.casefold().strip(), group.aspect.casefold().strip(),
+                                         group.change.casefold().strip(), group.scope.casefold().strip(),
+                                         sorted((str(evidence_map[c.evidenceId].url),
+                                                 " ".join(c.quote.split())) for c in group.citations)])
         groups.append(IssueGroup(id=group_id, summary=group.summary, affectedVersions=group.affectedVersions,
-                                 suggestion=group.suggestion, findingIds=members, citations=group.citations))
+                                 suggestion=group.suggestion, findingIds=members, citations=group.citations,
+                                 confirmationKey=change_key))
     return groups
