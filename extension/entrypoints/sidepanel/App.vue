@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { browser } from 'wxt/browser';
-import { correctionKey } from '../../src/corrections';
+import { computed } from 'vue';
 import { safeLink } from '../../src/sidepanel/safe-link';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
 import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
 import { useCorrections } from '../../src/sidepanel/use-corrections';
+import { useConfirmations } from '../../src/sidepanel/use-confirmations';
+import { findingCards } from '../../src/sidepanel/finding-groups';
 import type { Finding } from '../../src/types';
 
 const session = usePageSession();
@@ -20,6 +22,8 @@ const {
   shared, selectedCorrection, locationError, unlocatedFinding, connection, sharing, sharedGroups, sharedFindings, visibleFindings, visibleFindingCards,
   selectSharedCorrection, locateFinding, share, withdraw,
 } = useCorrections(session);
+const confirmationCards = computed(() => findingCards(session.findings.value, session.groups.value));
+const { confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation } = useConfirmations(session);
 
 function onFindingCardClick(finding: Finding) {
   if (window.getSelection()?.isCollapsed !== false) void locateFinding(finding);
@@ -39,7 +43,7 @@ function onFindingCardClick(finding: Finding) {
         <p v-if="page.title">{{ page.title }}</p>
       </div>
       <button v-if="busy" class="check" type="button" @click="stopAnalysis">停止检查</button>
-      <button v-else class="primary check" type="button" :disabled="sharing !== null" @click="analyze">检查版本变化</button>
+      <button v-else class="primary check" type="button" :disabled="confirming !== null" @click="analyze">检查版本变化</button>
       <div v-if="pageNeedsReload" class="notice" role="status">
         <p>请刷新知乎页面，重新读取正文。</p>
         <button class="reload" type="button" :disabled="reloadingPage" @click="reloadPage">刷新文章</button>
@@ -47,6 +51,7 @@ function onFindingCardClick(finding: Finding) {
       <p v-if="connection && connection !== checkStatus && connection !== status" class="notice">{{ connection }}</p>
       <p v-if="checkStatus" class="notice" role="status">{{ checkStatus }}</p>
       <p v-if="status" class="notice" role="status">{{ status }}</p>
+      <p v-if="confirmationStatus" class="notice" role="status">{{ confirmationStatus }} <button class="link" type="button" @click="refreshConfirmations">重试</button></p>
 
       <article v-if="selectedCorrection" class="card selected">
         <div class="row"><strong>{{ selectedCorrection.summary }}</strong><button type="button" class="link" @click="selectedCorrection = null">关闭</button></div>
@@ -85,13 +90,22 @@ function onFindingCardClick(finding: Finding) {
         </div>
       </details>
 
-      <section v-if="visibleFindingCards.length">
+      <section v-if="confirmationCards.length">
         <h2>版本提醒</h2>
-        <article v-for="card in visibleFindingCards" :key="card.id"
+        <article v-for="card in confirmationCards" :key="card.id"
           class="card finding-card" @click="onFindingCardClick(card.members[0]!.item)">
           <button class="item link finding-title" type="button" :aria-label="'定位原文：' + card.summary"
             title="定位原文" @click.stop="locateFinding(card.members[0]!.item)"><strong>{{ card.summary }}</strong></button>
           <p class="versions">受影响版本 · {{ card.affectedVersions }}</p>
+          <div v-if="confirmations[card.id]" class="confirmation" @click.stop>
+            <button type="button" :aria-pressed="confirmations[card.id]!.confirmed"
+              :title="confirmations[card.id]!.confirmed ? '点击撤回确认' : '确认此问题适用于上述版本'"
+              :disabled="busy || confirming !== null" @click.stop="toggleConfirmation(card.id)">
+              {{ confirming === card.id ? '正在保存…' : confirmations[card.id]!.confirmed ? '已确认' : '确认此问题' }}
+            </button>
+            <span>{{ confirmations[card.id]!.count }} 次读者确认</span>
+          </div>
+          <p v-if="confirmationErrors[card.id]" class="notice" role="status">{{ confirmationErrors[card.id] }}</p>
           <template v-if="card.grouped && card.suggestion">
             <p class="field-label">修改建议</p>
             <pre class="group-suggestion">{{ card.suggestion }}</pre>
@@ -116,25 +130,8 @@ function onFindingCardClick(finding: Finding) {
               </template>
               <p v-if="!card.grouped && unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
               <a v-if="!card.grouped && safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
-              <component :is="card.suggestion ? 'details' : 'div'" :class="{ 'finding-share-preview': card.suggestion }" @click.stop>
-                <template v-if="card.suggestion">
-                  <summary>查看并分享这处改法</summary>
-                  <pre>{{ item.suggestion }}</pre>
-                </template>
-                <button class="share" type="button" :disabled="busy || sharing !== null || sharedFindings.has(index)" @click.stop="share(index, item)">{{ sharedFindings.has(index) ? '已共享' : sharing === index ? '正在共享…' : '对我有效，分享给其他读者' }}</button>
-              </component>
             </div>
           </component>
-        </article>
-      </section>
-      <section v-if="shared.length">
-        <h2>已有勘误</h2>
-        <article v-for="group in sharedGroups" :key="correctionKey(group.correction)" class="card">
-          <button type="button" class="item link" @click="selectSharedCorrection(group.correction)">
-            <strong>{{ group.correction.summary }}</strong>
-            <span>{{ group.correction.affectedVersions }}</span>
-          </button>
-          <button v-if="group.withdrawIds.length" type="button" class="share" :disabled="busy || sharing !== null" @click="withdraw(group.withdrawIds)">撤回我的分享</button>
         </article>
       </section>
     </template>
@@ -182,7 +179,7 @@ a { color: #1c57ca; font-size: 12px; }
 .link { padding: 0; border: 0; white-space: nowrap; }
 .settings { margin-left: auto; font-size: 12px; }
 .selected { border-color: #9fbaf0; }
-.share { display: block; margin-top: 10px; }
+.confirmation { display: flex; align-items: center; gap: 9px; margin: 8px 0; color: #4d6080; font-size: 12px; }
 .item { display: grid; gap: 5px; width: 100%; text-align: left; white-space: normal; }
 .item span { color: #4d6080; font-size: 12px; }
 .finding-card { cursor: pointer; }
@@ -194,8 +191,6 @@ a { color: #1c57ca; font-size: 12px; }
 .finding-locations { border: 0; border-top: 1px solid #e0e7f1; border-radius: 0; margin: 10px 0 0; padding: 9px 0 0; cursor: default; }
 .finding-locations > summary { color: #234f91; font-size: 12px; }
 .finding-locations[open] > summary { margin-bottom: 10px; }
-.finding-share-preview { border: 0; margin: 8px 0 0; padding: 0; cursor: default; }
-.finding-share-preview > summary { color: #234f91; font-size: 12px; }
 .finding-member + .finding-member { border-top: 1px solid #e0e7f1; margin-top: 12px; padding-top: 12px; }
 .member-location { font-size: 12px; }
 </style>

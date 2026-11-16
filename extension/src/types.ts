@@ -47,6 +47,12 @@ export interface IssueGroup {
   citations: { evidenceId: string; quote: string }[];
 }
 
+export interface ConfirmationTarget {
+  id: string;
+  count: number;
+  confirmed: boolean;
+}
+
 export type SharedCorrection = Correction & {
   verificationStatus?: 'reader-confirmed' | 'reproduced';
   verifiedEnvironment?: string;
