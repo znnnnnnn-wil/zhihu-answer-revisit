@@ -16,6 +16,7 @@ class EvidenceRecord(BaseModel):
     url: HttpUrl
     excerpt: str = Field(min_length=1, max_length=6000)
     origin: Literal["builtin", "provided", "search", "fetched"]
+    passages: list[str] | None = None
 
 
 class EvidenceCitation(BaseModel):
@@ -40,9 +41,12 @@ def identity(prefix: str, values: list) -> str:
     return prefix + sha256(data.encode("utf-8")).hexdigest()[:24]
 
 
-def make_record(item: Evidence, origin: str) -> EvidenceRecord:
-    return EvidenceRecord(id=identity("e-", [str(item.url), item.excerpt, origin]),
-                          url=item.url, excerpt=item.excerpt, origin=origin)
+def make_record(item: Evidence, origin: str, *, passages: list[str] | None = None) -> EvidenceRecord:
+    contents = [str(item.url), item.excerpt, origin]
+    if passages is not None:
+        contents.append(passages)
+    return EvidenceRecord(id=identity("e-", contents), url=item.url, excerpt=item.excerpt,
+                          origin=origin, passages=passages)
 
 
 def quote_exists(quote: str, text: str) -> bool:

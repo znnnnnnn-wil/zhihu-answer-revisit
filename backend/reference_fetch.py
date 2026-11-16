@@ -15,6 +15,10 @@ from .grounding import EvidenceRecord, make_record
 
 MAX_BYTES = 1_000_000
 MAX_EXCERPT = 3000
+MAX_PASSAGES = 3
+PASSAGE_SIZE = 600
+NEIGHBOR_SIZE = 90
+HEADING_SIZE = 70
 TIMEOUT = 8
 REDIRECTS = {301, 302, 303, 307, 308}
 
@@ -93,7 +97,31 @@ class _Text(HTMLParser):
             (self.title if self.in_title else self.current).append(data)
 
 
-def _excerpt(text: str, html: bool, fragment: str, hint: str) -> str:
+def _terms(text: str) -> set[str]:
+    return {term.strip(".-") for term in re.findall(r"[\w.-]{3,}", text[:1000].casefold())
+            if len(term.strip(".-")) >= 3}
+
+
+def _passage_window(block: str, matched: set[str]) -> str:
+    if len(block) <= PASSAGE_SIZE or not matched:
+        return block[:PASSAGE_SIZE]
+    term = max(matched, key=lambda value: (len(value), value))
+    offset = max(0, block.casefold().index(term) - PASSAGE_SIZE // 3)
+    return block[offset:offset + PASSAGE_SIZE]
+
+
+def _heading_context(headings: list[tuple[int, int]], index: int) -> list[int]:
+    ancestors = []
+    for position, level in headings:
+        if position >= index:
+            break
+        while ancestors and ancestors[-1][1] >= level:
+            ancestors.pop()
+        ancestors.append((position, level))
+    return [position for position, _ in ancestors[-2:]]
+
+
+def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hint: str) -> tuple[str, list[str]]:
     title, target, headings = "", None, []
     if html:
         parser = _Text(fragment)
@@ -106,27 +134,45 @@ def _excerpt(text: str, html: bool, fragment: str, hint: str) -> str:
     else:
         blocks = [line.strip() for line in text.splitlines() if line.strip()]
     if not blocks:
-        return ""
-    terms = set(re.findall(r"[\w.-]{3,}", hint[:1000].casefold()))
-    scores = [sum(len(term) for term in terms if term in block.casefold()) for block in blocks]
+        return "", []
+
+    source_terms = _terms(source_hint)
+    article_terms = _terms(article_hint)
+    identifiers = sorted(set(re.findall(r"\b[a-z_]\w*(?:\.[a-z_]\w*)+\b",
+                                       (source_hint + "\n" + article_hint).casefold())))
+    identifier_pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, identifiers)) + r")\b") if identifiers else None
     begin, end = target or 0, len(blocks)
     level = next((level for index, level in headings if index == target), None)
     if level is not None:
         end = next((index for index, other in headings if index > begin and other <= level), end)
-    candidates = range(begin, end)
-    best = max(candidates, key=lambda index: scores[index], default=begin)
-    target = best if scores[min(best, len(blocks) - 1)] else begin
-    target = min(target, len(blocks) - 1)
-    start = max(0, target - 1)
-    selected = blocks[target]
-    matches = [(len(term), selected.casefold().index(term)) for term in terms if term in selected.casefold()]
-    offset = max(0, max(matches)[1] - 500) if matches and len(selected) > 2400 else 0
-    selected = selected[offset:offset + 2400]
-    if start < target and len(blocks[start]) + len(selected) < MAX_EXCERPT - 200:
-        selected = blocks[start] + "\n" + selected
-    context = [blocks[index][:200] for index, _ in headings if index <= target][-2:]
-    selected = "\n".join(([title] if title else []) + context + [selected] + blocks[target + 1:])
-    return selected[:MAX_EXCERPT]
+    heading_indices = {index for index, _ in headings}
+    ranked = []
+    for index in range(begin, end):
+        if index in heading_indices:
+            continue
+        block = blocks[index].casefold()
+        specific = set(identifier_pattern.findall(block)) if identifier_pattern else set()
+        source = {term for term in source_terms if term in block}
+        article = {term for term in article_terms if term in block}
+        score = tuple(sum(map(len, matches)) for matches in (specific, source, article))
+        ranked.append((score, index, specific or source or article))
+    ranked.sort(key=lambda row: row[0], reverse=True)
+    chosen = [row for row in ranked if any(row[0])][:MAX_PASSAGES] or ranked[:1]
+
+    chunks = [title] if title else []
+    passages = []
+    non_neighbors = heading_indices | {index for _, index, _ in chosen}
+    for _, index, matched in chosen:
+        window = [blocks[heading][:HEADING_SIZE] for heading in _heading_context(headings, index)]
+        if index > begin and index - 1 not in non_neighbors:
+            window.append(blocks[index - 1][-NEIGHBOR_SIZE:])
+        passage = _passage_window(blocks[index], matched)
+        window.append(passage)
+        passages.append(passage)
+        if index + 1 < end and index + 1 not in non_neighbors:
+            window.append(blocks[index + 1][:NEIGHBOR_SIZE])
+        chunks.append("\n".join(window))
+    return "\n\n".join(chunks), passages
 
 
 def fetch_reference(item: Evidence, hint: str = "") -> EvidenceRecord | None:
@@ -167,8 +213,8 @@ def fetch_reference(item: Evidence, hint: str = "") -> EvidenceRecord | None:
                 return None
             charset = response.headers.get_content_charset() or "utf-8"
             text = raw.decode(charset, errors="replace")
-            excerpt = _excerpt(text, mime != "text/plain", unquote(parts.fragment), hint)
-            return make_record(Evidence(url=url, excerpt=excerpt), "fetched") if excerpt else None
+            excerpt, passages = _excerpt(text, mime != "text/plain", unquote(parts.fragment), item.excerpt, hint)
+            return make_record(Evidence(url=url, excerpt=excerpt), "fetched", passages=passages) if excerpt else None
         return None
     except (OSError, ValueError, LookupError, HTTPException):
         return None

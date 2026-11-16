@@ -82,6 +82,37 @@ class ReferenceFetchTests(unittest.TestCase):
         self.connection.return_value.getresponse.return_value = Response(text, mime="text/html")
         self.assertIn("DataFrame.append was removed", self.read(hint="DataFrame.append").excerpt)
 
+    def test_source_excerpt_locates_evidence_beyond_broad_article_hint(self):
+        original = "Removed deprecated Series.append(), DataFrame.append(); use concat() instead."
+        text = ('<title>Pandas 2.0 release</title><h2 id="changes">Changes</h2>'
+                '<p>Installation tutorial</p>'
+                + ''.join('<p>Unrelated migration details ' + 'x' * 200 + '</p>' for _ in range(18))
+                + '<p>' + original + '</p>')
+        self.connection.return_value.getresponse.return_value = Response(text, mime="text/html")
+        source = Evidence(url=URL + "#changes", excerpt=(
+            "Pandas 2.0 removed the deprecated Series.append() and DataFrame.append() methods; "
+            "use concat() instead. Fabricated caller-only conclusion."
+        ))
+        result = fetch.fetch_reference(source, "Installation tutorial " * 100 + "DataFrame.append")
+        self.assertEqual(result.origin, "fetched")
+        self.assertIn(original, result.excerpt)
+        self.assertIn("Pandas 2.0 release", result.excerpt)
+        self.assertNotIn("Fabricated caller-only conclusion", result.excerpt)
+
+    def test_source_keeps_specific_entries_and_separate_version_context(self):
+        removal = "Removed DataFrame.append(). Use concat instead."
+        another = "Removed Frame.insert_row(). Use concat instead."
+        html = ("<title>Release notes</title><h2>2.0</h2><p>Applies to Python 3.9+.</p>"
+                f"<p>{removal}</p><p>Preserve the index when migrating.</p>"
+                "<p>" + "Unrelated details " * 1000 + "</p><h2>3.0</h2>"
+                f"<p>{another}</p>")
+        self.connection.return_value.getresponse.return_value = Response(html, mime="text/html")
+        result = self.read(hint="Tutorial introduction " * 150 + " DataFrame.append Frame.insert_row")
+        self.assertCountEqual(result.passages, [another, removal])
+        self.assertIn(f"\n\n3.0\n{another}", result.excerpt)
+        self.assertIn(f"2.0\nApplies to Python 3.9+.\n{removal}\nPreserve the index", result.excerpt)
+        self.assertNotIn("Unrelated details", result.excerpt)
+
     def test_download_size_is_bounded_and_does_not_use_caller_excerpt(self):
         self.connection.return_value.getresponse.return_value = Response("x" * (fetch.MAX_BYTES + 2))
         self.assertIsNone(self.read())

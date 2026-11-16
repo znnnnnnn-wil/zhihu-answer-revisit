@@ -34,6 +34,7 @@ RESEARCH_PROMPT = """你是查证 Agent，为旧文章中的具体用法、数�
 origin=provided是读者材料，builtin是内置概述，search是搜索摘要，只有fetched是
 服务端实际读取的来源正文。正文缺少必要上下文时可再查其它官方页面，不能把摘要
 称为已读取的完整公告。followups是独立复核员指出的缺口，请优先处理并查明范围。
+定向补查时，已有fetched片段缺少相关原句，可以再次选择它的readEvidenceIds重新定位正文。
 queries最多两项，hosts只能选trustedHosts；readEvidenceIds最多三项，原样引用
 evidence中的id；可用预算在budget中。证据足够或无可行检索时done=true。
 只返回JSON {"queries":[{"query":"...","hosts":["..."]}],
@@ -51,6 +52,7 @@ class ResearchAgent:
         self._records: dict[str, EvidenceRecord] = {}
         self._queries: set[tuple] = set()
         self._reads: set[str] = set()
+        self._refreshes: set[tuple[str, str]] = set()
 
     @property
     def records(self) -> list[EvidenceRecord]:
@@ -65,16 +67,21 @@ class ResearchAgent:
             return False
         return True
 
-    def _remember(self, record: EvidenceRecord):
+    def _remember(self, record: EvidenceRecord, *, refresh: bool = False):
         priority = {"provided": 0, "search": 1, "builtin": 2, "fetched": 3}
         key = str(record.url)
         previous = self._records.get(key)
-        if previous is None or priority[record.origin] > priority[previous.origin]:
+        if (previous is None or priority[record.origin] > priority[previous.origin]
+                or (refresh and record.origin == previous.origin == "fetched")):
             self._records[key] = record
 
-    def _read(self, record: EvidenceRecord, hint: str):
+    def _read(self, record: EvidenceRecord, hint: str, *, refresh: bool = False):
         url = str(record.url)
-        if record.origin == "fetched" or url in self._reads or urlsplit(url).hostname not in trusted_hosts():
+        if urlsplit(url).hostname not in trusted_hosts():
+            return
+        if not refresh and (record.origin == "fetched" or url in self._reads):
+            return
+        if refresh and (url, hint) in self._refreshes:
             return
         if self.read_count >= self.max_reads:
             self.exhausted = True
@@ -82,8 +89,10 @@ class ResearchAgent:
         if not self._available(8):
             return
         self._reads.add(url)
+        if refresh:
+            self._refreshes.add((url, hint))
         self.read_count += 1
-        item = Evidence(url=record.url, excerpt=record.excerpt[:3000])
+        item = Evidence(url=record.url, excerpt=(hint if refresh else record.excerpt)[:3000])
         try:
             fetched = fetch_reference(item, hint)
         except (HTTPException, OSError, ValueError):
@@ -93,9 +102,9 @@ class ResearchAgent:
         if fetched is None:
             self.failed = True
         elif fetched.origin == "fetched":
-            self._remember(fetched)
+            self._remember(fetched, refresh=refresh)
 
-    def _search(self, query: SearchQuery, hint: str):
+    def _search(self, query: SearchQuery, hint: str, *, refresh: bool = False):
         hosts = sorted(set(query.hosts) & trusted_hosts())
         key = (query.query.strip().casefold(), tuple(hosts))
         if not hosts or key in self._queries:
@@ -119,7 +128,7 @@ class ResearchAgent:
         for item in items:
             record = make_record(item, "search")
             self._remember(record)
-            self._read(record, hint)
+            self._read(record, hint, refresh=refresh)
 
     def collect(self, segments: list[Segment], seeds: list[EvidenceRecord],
                 followups: list[ReviewFollowup] | None = None, *, title: str = "",
@@ -127,6 +136,9 @@ class ResearchAgent:
         for seed in seeds:
             self._remember(seed)
         hint = (title[:500] + "\n" + article_context[:6000] + "\n" + "\n".join(segment.text for segment in segments))[:16000]
+        requests = [item.model_dump() if hasattr(item, "model_dump") else item for item in (followups or [])]
+        if requests:
+            hint = ("\n".join(item["query"] for item in requests) + "\n" + hint)[:16000]
         for seed in seeds:
             if not self._available():
                 return self.records
@@ -144,7 +156,7 @@ class ResearchAgent:
                        "segments": [item.model_dump() for item in segments],
                        "evidence": [item.model_dump(mode="json") for item in self.records],
                        "trustedHosts": sorted(trusted_hosts()),
-                       "followups": [item.model_dump() if hasattr(item, "model_dump") else item for item in (followups or [])],
+                       "followups": requests,
                        "completedQueries": [key[0] for key in sorted(self._queries)],
                        "attemptedReadUrls": sorted(self._reads),
                        "budget": {"queries": max(0, self.max_queries - self.query_count),
@@ -159,11 +171,11 @@ class ResearchAgent:
             if not self._available():
                 break
             for query in plan.queries:
-                self._search(query, hint)
+                self._search(query, hint, refresh=bool(requests))
             by_id = {item.id: item for item in self.records}
             for evidence_id in plan.readEvidenceIds:
                 if evidence_id in by_id:
-                    self._read(by_id[evidence_id], hint)
+                    self._read(by_id[evidence_id], hint, refresh=bool(requests))
             if plan.done or not (plan.queries or plan.readEvidenceIds):
                 break
         return self.records
