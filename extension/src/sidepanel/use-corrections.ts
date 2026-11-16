@@ -6,7 +6,7 @@ import { findingCards } from './finding-groups';
 import type { Finding, SelectedCorrection, SharedCorrection } from '../protocol';
 import type { PageSession, PageSnapshot } from './use-page-session';
 
-export function useCorrections(session: PageSession, client = browser) {
+export function useCorrections(session: PageSession, client = browser, loadShared = true) {
   const shared = ref<SharedCorrection[]>([]);
   const selectedCorrection = ref<SharedCorrection | null>(null);
   const locationError = ref('');
@@ -72,6 +72,10 @@ export function useCorrections(session: PageSession, client = browser) {
   }
 
   async function refreshCorrections(snapshot: PageSnapshot, current: () => boolean) {
+    if (!loadShared) {
+      await loadSelected(snapshot, current);
+      return;
+    }
     if (session.pageNeedsReload.value) {
       shared.value = [];
       connection.value = '';

@@ -2,7 +2,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
 import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../backend-config';
 import { sendPageMessage } from '../messaging';
-import { isZhihuContent } from '../protocol';
+import { isActiveCheck, isZhihuContent } from '../protocol';
 import { parseZhihuSource } from '../zhihu-url';
 import { findingCards } from './finding-groups';
 import type { CheckState, Finding, IssueGroup, PageContent } from '../protocol';
@@ -95,10 +95,11 @@ export function usePageSession(client = browser) {
     if (run !== checkRead || !isAnalysisCurrent(snapshot) || result?.url !== snapshot.url
       || result.serviceUrl !== snapshot.serviceUrl) return;
     const state = result.state;
-    findings.value = state?.findings ?? [];
-    groups.value = state?.groups ?? [];
+    const checking = isActiveCheck(state);
+    findings.value = checking ? [] : state?.findings ?? [];
+    groups.value = checking ? [] : state?.groups ?? [];
     checkId.value = state?.id ?? '';
-    busy.value = state?.phase === 'classifying' || state?.phase === 'checking';
+    busy.value = checking;
     checkStatus.value = describeCheck(state);
   }
 

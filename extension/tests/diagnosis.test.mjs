@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { B, finding, defer, flush, harness, view, contentHarness } from './helpers/runtime.mjs';
 
-test('全文检查结果继续显示，报错诊断使用已捕获的选区并独立显示', async () => {
+test('全文检查完成后结果继续显示，报错诊断使用已捕获的选区并独立显示', async () => {
   const h = harness();
   h.browser.runtime.sendMessage = async message => {
     h.calls.push(message);
-    if (message.type === 'check-create') return { id: 'check', phase: 'checking', findings: [finding], message: '正在检查' };
+    if (message.type === 'check-create') return { id: 'check', phase: 'completed', findings: [finding], message: '已检查' };
     if (message.type === 'diagnose') return { cause: '旧 API 已移除', fix: '使用新 API', needsMoreInfo: false };
     return { corrections: [] };
   };
@@ -23,7 +23,7 @@ test('全文检查结果继续显示，报错诊断使用已捕获的选区并�
   h.browser.tabs.sendMessage = async (_tabId, message) => page.send(message);
   const panel = await view('entrypoints/sidepanel/App.vue', h);
   assert.equal(panel.findings.value[0].quote, finding.quote);
-  assert.equal(panel.busy.value, true);
+  assert.equal(panel.busy.value, false);
   await panel.useSelectedText();
   assert.match(panel.diagnosisStatus.value, /选中/);
   assert.equal(panel.diagnosisQuote.value, '');

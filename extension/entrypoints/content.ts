@@ -1,7 +1,7 @@
 import { browser } from 'wxt/browser';
 import { findCorrectionTarget, locateCorrection, readContentRuns, readDiagnosisSelection, renderCorrections } from '../src/content';
 import { isActiveCheck, isPageRequest, isZhihuContent } from '../src/protocol';
-import { sendApiMessage, sendRuntimeMessage } from '../src/messaging';
+import { sendRuntimeMessage } from '../src/messaging';
 import { groupCorrections } from '../src/corrections';
 import { createCheckRunner } from '../src/check-runner';
 import { AUTO_CHECK_KEY, BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
@@ -59,9 +59,7 @@ export default defineContentScript({
   main(ctx) {
     let pageUrl = location.href;
     let diagnosisSelection = '';
-    let shared: SharedCorrection[] = [];
     let findings: SharedCorrection[] = [];
-    let generation = 0;
     let serviceGeneration = 0;
     let autoEnabled = false;
     let automaticRun = false;
@@ -75,7 +73,8 @@ export default defineContentScript({
     const checks = createCheckRunner(state => {
       if (disposed) return;
       if (!state) checkTargets.clear();
-      findings = (state?.findings ?? []).map((finding, index) => ({
+      const visibleFindings = isActiveCheck(state) ? [] : state?.findings ?? [];
+      findings = visibleFindings.map((finding, index) => ({
         ...finding, id: 'preview-' + index, sourceUrl: location.href,
       }));
       render();
@@ -111,23 +110,13 @@ export default defineContentScript({
     }
 
     function render() {
-      renderCorrections(groupCorrections([...shared, ...findings]).map(group => group.correction), correction => {
+      renderCorrections(groupCorrections(findings).map(group => group.correction), correction => {
         void sendRuntimeMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
       });
     }
 
     async function refresh() {
-      const requestedUrl = location.href;
-      const request = ++generation;
-      if (!isZhihuContent(requestedUrl)) return;
-      try {
-        const result = await sendApiMessage({ type: 'corrections', url: requestedUrl });
-        if (generation !== request || location.href !== requestedUrl) return;
-        if (result?.corrections) shared = result.corrections;
-        render();
-      } catch {
-        // The sidebar reports connection errors when the user starts an analysis.
-      }
+      render();
     }
 
     function updateUrl() {
@@ -138,7 +127,6 @@ export default defineContentScript({
       checks.reset();
       clearTimeout(automaticTimer);
       automaticTimer = undefined;
-      shared = [];
       findings = [];
       render();
       void refresh();
@@ -161,7 +149,7 @@ export default defineContentScript({
         return element?.closest('.RichText, article, [itemprop="articleBody"]');
       });
       if (relevant) scheduleAutomaticCheck(bodyChanged);
-      if (!relevant || (!shared.length && !findings.length)) return;
+      if (!relevant || !findings.length) return;
       clearTimeout(renderTimer);
       renderTimer = window.setTimeout(render, 150);
     });
@@ -248,13 +236,11 @@ export default defineContentScript({
     ctx.onInvalidated(() => browser.runtime.onMessage.removeListener(listener));
     async function reloadService() {
       const request = ++serviceGeneration;
-      generation++;
       checks.reset();
       automaticRun = false;
       clearTimeout(automaticTimer);
       automaticTimer = undefined;
       serviceUrl = '';
-      shared = [];
       findings = [];
       render();
       const stored = await browser.storage.local.get([BACKEND_URL_KEY, AUTO_CHECK_KEY]);
@@ -277,7 +263,7 @@ export default defineContentScript({
       }
     };
     browser.storage.onChanged.addListener(onStorageChanged);
-    ctx.onInvalidated(() => { generation++; serviceGeneration++; browser.storage.onChanged.removeListener(onStorageChanged); });
+    ctx.onInvalidated(() => { serviceGeneration++; browser.storage.onChanged.removeListener(onStorageChanged); });
     void reloadService().catch(console.warn);
   },
 });
