@@ -10,12 +10,14 @@ from starlette.concurrency import run_in_threadpool
 from .api import router as analysis_router
 from .checks import CheckManager, router as checks_router
 from .corrections import create_router as corrections_router, initialize_database
+from .confirmations import create_router as confirmations_router, initialize_confirmations
 
 
 def create_app(database_path: Path) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         initialize_database(database_path)
+        initialize_confirmations(database_path)
         manager = CheckManager()
         app.state.check_manager = manager
         try:
@@ -27,6 +29,7 @@ def create_app(database_path: Path) -> FastAPI:
     app.include_router(analysis_router)
     app.include_router(checks_router)
     app.include_router(corrections_router(database_path))
+    app.include_router(confirmations_router(database_path))
     return app
 
 

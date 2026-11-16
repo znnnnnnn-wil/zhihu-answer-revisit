@@ -186,6 +186,11 @@ class CheckManager:
         with self._lock:
             return self._get(identity).state.model_copy(deep=True)
 
+    def confirmation_snapshot(self, identity: str):
+        with self._lock:
+            job = self._get(identity)
+            return job.state.model_copy(deep=True), str(job.request.sourceUrl)
+
     def stop(self, identity: str) -> CheckState:
         with self._lock:
             job = self._get(identity)

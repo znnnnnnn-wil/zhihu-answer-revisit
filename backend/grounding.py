@@ -34,6 +34,7 @@ class IssueGroup(BaseModel):
     suggestion: GroupSuggestion | None = None
     findingIds: list[str] = Field(min_length=2, max_length=80)
     citations: list[EvidenceCitation] = Field(min_length=1, max_length=8)
+    confirmationKey: str | None = None
 
 
 def identity(prefix: str, values: list) -> str:
