@@ -46,25 +46,29 @@ LEGACY_PANDAS_APPEND_URL = "https://pandas.pydata.org/pandas-docs/version/2.0.0/
 
 
 def article_library_context(text: str) -> str:
-    """Collect a bounded excerpt of library references for checks split into batches."""
+    """Keep library names and declarations for interpreting a different batch."""
     lines = text.splitlines()
-    references = {}
+    names = []
+    declarations = {}
     for name in ("pandas", "DataFrame", "pydantic", "BaseModel"):
         pattern = re.compile(rf"\b{name}\b", re.IGNORECASE)
         seen = set()
         for index, line in enumerate(lines):
-            match = pattern.search(line)
-            if not match:
+            if not pattern.search(line):
                 continue
-            start = max(0, match.start() - 200)
-            excerpt = line[start:start + 480].strip()
+            if name not in names:
+                names.append(name)
+            declaration = re.match(r"\s*(?:from\s+\w|import\s+\w|\w+\s*=\s*(?:\w+\.)?(?:DataFrame|BaseModel)\s*\()", line)
+            if declaration is None:
+                continue
+            excerpt = line.strip()[:480]
             if excerpt in seen:
                 continue
             seen.add(excerpt)
-            references[index, start] = excerpt
+            declarations[index] = excerpt
             if len(seen) == 2:
                 break
-    return "\n".join(references[position] for position in sorted(references))
+    return "\n".join(names + [declarations[position] for position in sorted(declarations)])
 
 
 def known_evidence(text: str, *, library_context: str = "") -> list[Evidence]:
