@@ -1,4 +1,4 @@
-import type { AnalysisRequest, AnalysisResult, CheckInput, CheckState, DiagnosisInput, DiagnosisResult, PageContent, SharedCorrection } from './types';
+import type { AnalysisRequest, AnalysisResult, CheckInput, CheckState, ConfirmationTarget, DiagnosisInput, DiagnosisResult, PageContent, SharedCorrection } from './types';
 
 export type * from './types';
 export { isZhihuContent } from './zhihu-url';
@@ -14,6 +14,8 @@ export type ApiRequest =
   | { type: 'withdraw'; serviceUrl: string; id: string }
   | { type: 'check-create'; serviceUrl: string; input: CheckInput }
   | { type: 'check-read' | 'check-stop'; serviceUrl: string; id: string }
+  | { type: 'confirmation-read'; serviceUrl: string; id: string }
+  | { type: 'confirmation-set'; serviceUrl: string; id: string; targetId: string; confirmed: boolean }
   | { type: 'share'; serviceUrl: string; correction: Omit<SharedCorrection, 'id' | 'verificationStatus'> };
 
 export interface ApiResponseMap {
@@ -24,6 +26,8 @@ export interface ApiResponseMap {
   'check-create': CheckState;
   'check-read': CheckState;
   'check-stop': CheckState;
+  'confirmation-read': { targets: ConfirmationTarget[] };
+  'confirmation-set': ConfirmationTarget;
   share: { correction: SharedCorrection };
 }
 
@@ -61,7 +65,7 @@ export type RuntimeNotification =
 export type RuntimeRequest = ApiRequest | RuntimeNotification;
 export type RuntimeResponse<T extends RuntimeRequest> = T extends ApiRequest ? ApiResponse<T> : void;
 
-const apiTypes = new Set<string>(['corrections', 'diagnose', 'analyze', 'withdraw', 'check-create', 'check-read', 'check-stop', 'share']);
+const apiTypes = new Set<string>(['corrections', 'diagnose', 'analyze', 'withdraw', 'check-create', 'check-read', 'check-stop', 'share', 'confirmation-read', 'confirmation-set']);
 const pageTypes = new Set<string>(['page-content', 'diagnosis-selection', 'check-state', 'stop-check', 'start-check', 'filter-corrections', 'locate-correction', 'locate-finding', 'refresh-corrections']);
 
 function messageType(value: unknown): string | undefined {

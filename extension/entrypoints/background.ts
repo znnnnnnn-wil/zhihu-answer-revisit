@@ -28,6 +28,10 @@ async function callApi(message: ApiRequest, sender: MessageSender) {
     case 'check-create': endpoint = '/api/checks'; method = 'POST'; body = message.input; break;
     case 'check-read': endpoint = '/api/checks/' + encodeURIComponent(message.id); break;
     case 'check-stop': endpoint = '/api/checks/' + encodeURIComponent(message.id); method = 'DELETE'; break;
+    case 'confirmation-read': endpoint = '/api/checks/' + encodeURIComponent(message.id) + '/confirmations'; break;
+    case 'confirmation-set':
+      endpoint = '/api/checks/' + encodeURIComponent(message.id) + '/confirmations/' + encodeURIComponent(message.targetId);
+      method = 'PUT'; body = { confirmed: message.confirmed }; break;
   }
   const options: RequestInit = { method, headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body) };
@@ -47,7 +51,7 @@ async function callApi(message: ApiRequest, sender: MessageSender) {
     if (!await browser.permissions.contains({ origins: [backendPermission(baseUrl)] })) {
       return { error: '缺少服务站点的访问权限，请在服务设置中重新保存地址。' };
     }
-    if (['corrections', 'share', 'withdraw', 'check-create'].includes(message.type)) {
+    if (['corrections', 'share', 'withdraw', 'check-create', 'confirmation-read', 'confirmation-set'].includes(message.type)) {
       const ownerScope = message.type === 'check-create' && checkScope !== undefined ? `\n${checkScope}` : '';
       const bytes = new TextEncoder().encode(await ownerToken() + '\n' + baseUrl + ownerScope);
       const digest = await crypto.subtle.digest('SHA-256', bytes);
