@@ -24,6 +24,62 @@ test('侧栏概括检查结果并提示未覆盖的正文', async () => {
   assert.equal(panel.checkStatus.value, state.message);
 });
 
+test('侧栏等待整篇复核结束后直接展示最终分组', async () => {
+  const h = harness();
+  const send = h.browser.tabs.sendMessage;
+  const findings = [1, 2, 3, 4].map(index => ({ ...finding, id: `F${index}`, segmentId: `block-${index}` }));
+  const group = { id: 'G1', summary: '同一项变化', affectedVersions: '2+',
+    findingIds: findings.map(item => item.id), citations: [], suggestion: '统一改法' };
+  let state = { id: 'task', phase: 'checking', findings, groups: [] };
+  h.browser.tabs.sendMessage = async (tab, message) => message.type === 'check-state'
+    ? { url, serviceUrl: A, state } : send(tab, message);
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  assert.equal(panel.confirmationCards.value.length, 0);
+  state = { ...state, groups: [group] };
+  await panel.readCheck();
+  assert.equal(panel.confirmationCards.value.length, 0);
+  state = { ...state, phase: 'completed' };
+  await panel.readCheck();
+  assert.equal(panel.confirmationCards.value.length, 1);
+  assert.equal(panel.confirmationCards.value[0].members.length, 4);
+  assert.equal(panel.checkStatus.value, '有 1 个问题可能需要更新，涉及 4 处原文。');
+  for (const phase of ['classifying', 'checking', 'stopped', 'failed']) {
+    state = { ...state, phase, groups: [] };
+    await panel.readCheck();
+    assert.equal(panel.confirmationCards.value.length, panel.busy.value ? 0 : 4);
+  }
+});
+
+test('正文等待终态再标记本次提醒，并保留停止或失败前已经找到的位置', async () => {
+  for (const phase of ['completed', 'stopped', 'failed']) {
+    const h = harness();
+    h.store[config.AUTO_CHECK_KEY] = false;
+    let state = { id: 'task', phase: 'checking', findings: [finding] };
+    h.browser.runtime.sendMessage = async message => {
+      h.calls.push(message);
+      if (message.type === 'check-create' || message.type === 'check-read') return state;
+      return { corrections: [correction] };
+    };
+    const page = contentHarness(h);
+    await flush();
+    assert.equal(h.calls.some(message => message.type === 'corrections'), false);
+    page.send({ type: 'start-check', url, serviceUrl: A, context: {} });
+    await flush();
+    assert.equal(page.send({ type: 'check-state' }).state.findings.length, 1);
+    assert.equal(page.renders.at(-1).length, 0);
+    if (phase === 'stopped') {
+      const { run } = page.send({ type: 'check-state' });
+      page.send({ type: 'stop-check', url, serviceUrl: A, run });
+    } else {
+      state = { ...state, phase };
+      await page.tick();
+    }
+    assert.equal(page.send({ type: 'check-state' }).state.phase, phase);
+    assert.equal(page.renders.at(-1).length, 1);
+    assert.equal(page.renders.at(-1)[0].quote, finding.quote);
+  }
+});
+
 test('切换文章和停止检查都会丢弃旧检查的晚到结果', async () => {
   const h = harness();
   const oldRead = defer();
@@ -195,7 +251,7 @@ test('切换时挂起的原文勘误选择不能重新出现', async () => {
   assert.equal(state.selectedCorrection.value, null);
 });
 
-test('旧知乎标签无法读取时可刷新该标签，恢复后加载已有勘误', async () => {
+test('旧知乎标签刷新后恢复正文，不再自动加载旧共享勘误', async () => {
   const h = harness();
   h.browser.tabs.query = async () => [{ id: 1, url, title: '知乎标签页' }];
   let contentConnected = false;
@@ -228,7 +284,8 @@ test('旧知乎标签无法读取时可刷新该标签，恢复后加载已有�
   await state.refresh();
   assert.equal(state.pageNeedsReload.value, false);
   assert.equal(state.page.value.title, '教程正文');
-  assert.deepEqual(state.shared.value, [correction]);
+  assert.equal(state.shared.value.length, 0);
+  assert.equal(h.calls.some(message => message.type === 'corrections'), false);
 });
 
 test('原文同步清标签，拒绝旧分析；刷新不会取消服务配置同步', async () => {

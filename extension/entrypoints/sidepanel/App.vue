@@ -21,7 +21,7 @@ const {
 const {
   shared, selectedCorrection, locationError, unlocatedFinding, connection, sharing, sharedGroups, sharedFindings, visibleFindings, visibleFindingCards,
   selectSharedCorrection, locateFinding, share, withdraw,
-} = useCorrections(session);
+} = useCorrections(session, browser, false);
 const confirmationCards = computed(() => findingCards(session.findings.value, session.groups.value));
 const { confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation } = useConfirmations(session);
 

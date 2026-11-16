@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { A, B, config, contentHarness, correction, defer, finding, flush, url, load, harness, view } from './helpers/runtime.mjs';
+import { A, B, config, contentHarness, correction, defer, finding, flush, url, load, harness, mountSetup, view } from './helpers/runtime.mjs';
 
 const { correctionKey, groupCorrections } = load('src/corrections.ts');
 
@@ -79,7 +79,7 @@ test('同一原句的不同原因、版本、改法或依据分别展示', () =>
   assert.equal(groupCorrections([correction, ...variants]).length, 5);
 });
 
-test('共享后只显示已有勘误，部分撤回失败时保留剩余本人记录', async () => {
+test('兼容模块仍支持旧共享的部分撤回与恢复', async () => {
   const h = harness();
   const seed = { ...correction, id: 'seed', verificationStatus: 'reproduced' };
   const mine = { ...correction, id: 'mine', canWithdraw: true };
@@ -96,7 +96,13 @@ test('共享后只显示已有勘误，部分撤回失败时保留剩余本人�
     }
     return { corrections: [...rows] };
   };
-  const state = await view('entrypoints/sidepanel/App.vue', h);
+  const imports = { 'wxt/browser': { browser: h.browser } };
+  const { usePageSession } = load('src/sidepanel/use-page-session.ts', imports);
+  const { useCorrections } = load('src/sidepanel/use-corrections.ts', imports);
+  const { state } = await mountSetup(() => {
+    const session = usePageSession(h.browser);
+    return { ...session, ...useCorrections(session, h.browser) };
+  });
   state.findings.value = [finding];
   await state.share(0, finding);
   assert.equal(state.visibleFindings.value.length, 0);
