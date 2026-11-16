@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend import analysis, api, llm
-from backend.evidence import Evidence, known_evidence
+from backend.evidence import Evidence, article_library_context, known_evidence
 
 
 SOURCE = "https://zhuanlan.zhihu.com/p/123"
@@ -22,6 +22,13 @@ def finding(**changes):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_other_batches_supply_library_declarations_without_teaching_claims(self):
+        context = article_library_context("DataFrame supports adding rows via append.\nimport pandas as pd\n"
+                                          "df = pd.DataFrame()\nfrom pydantic import BaseSettings")
+        self.assertIn("df = pd.DataFrame()", context)
+        self.assertIn("from pydantic import BaseSettings", context)
+        self.assertNotIn("supports adding rows", context)
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
