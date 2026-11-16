@@ -89,6 +89,27 @@ class ReviewTests(unittest.TestCase):
         for citation in ({"evidenceId": "unknown", "quote": TEXT}, {"evidenceId": "E1", "quote": "cooldown changed from 10 to 5"}):
             self.assertEqual(self.validate([group(citations=[citation])]), [])
 
+    def test_citation_must_match_one_body_passage(self):
+        title = "PC 1.8 Balance Changes"
+        cooldown = "Sprint cooldown changed from 10 to 6 seconds."
+        stamina = "Stamina cost changed from 20 to 15."
+        evidence = record(passages=[cooldown, stamina]).model_copy(update={
+            "excerpt": "\n".join((title, cooldown, stamina)),
+        })
+        proposal = group(citations=[{"evidenceId": "E1", "quote": cooldown}])
+        self.assertEqual(len(self.validate([proposal], [evidence])), 1)
+        for quote in (title, f"{cooldown}\n{stamina}"):
+            with self.subTest(quote=quote):
+                proposal = group(citations=[{"evidenceId": "E1", "quote": quote}])
+                self.assertEqual(self.validate([proposal], [evidence]), [])
+
+    def test_oversized_quote_does_not_discard_other_group(self):
+        findings = [*self.findings, finding("F4", "stamina cost 20")]
+        oversized = group([item.id for item in findings[2:]],
+                          citations=[{"evidenceId": "E1", "quote": "x" * 2001}])
+        groups = self.validate([oversized, group()], findings=findings)
+        self.assertEqual([item.findingIds for item in groups], [[item.id for item in findings[:2]]])
+
     def test_every_member_requires_matching_source_citation(self):
         other = "https://game.example/console/1.8"
         findings = [self.findings[0], self.findings[1].model_copy(update={"evidenceUrl": other})]

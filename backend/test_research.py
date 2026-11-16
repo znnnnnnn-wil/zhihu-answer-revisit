@@ -65,6 +65,48 @@ class ResearchTests(unittest.TestCase):
         self.fetch.assert_called_once()
         self.assertTrue(agent.failed)
 
+    def test_followup_can_reselect_fetched_source_with_targeted_hint(self):
+        relevant = make_record(Evidence(url=URL, excerpt="collections.Iterable was removed"), "fetched")
+        self.fetch.side_effect = [FETCHED, relevant]
+        self.model.return_value = plan(done=True)
+        agent = self.agent(secret="fixture")
+        self.assertEqual(agent.collect(SEGMENTS, [SEED]), [FETCHED])
+        self.model.return_value = plan(readEvidenceIds=[FETCHED.id], done=True)
+        followup = {"findingIds": ["F1"], "query": "collections.Iterable removed",
+                    "hosts": ["docs.python.org"], "reason": "缺少移除原句"}
+
+        self.assertEqual(agent.collect(SEGMENTS, [], [followup]), [relevant])
+        self.assertEqual(agent.read_count, 2)
+        self.assertFalse(agent.exhausted)
+        item, hint = self.fetch.call_args.args
+        self.assertTrue(hint.startswith(followup["query"]))
+        self.assertTrue(item.excerpt.startswith(followup["query"]))
+        self.assertNotIn("actual downloaded text", item.excerpt)
+
+    def test_failed_followup_keeps_fetched_evidence_and_does_not_repeat_same_read(self):
+        self.fetch.side_effect = [FETCHED, None]
+        self.model.return_value = plan(done=True)
+        agent = self.agent(secret="fixture")
+        agent.collect(SEGMENTS, [SEED])
+        self.model.return_value = plan(readEvidenceIds=[FETCHED.id], done=True)
+        followup = {"findingIds": ["F1"], "query": "collections.Iterable removed",
+                    "hosts": ["docs.python.org"], "reason": "缺少原句"}
+        for _ in range(2):
+            self.assertEqual(agent.collect(SEGMENTS, [], [followup]), [FETCHED])
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertTrue(agent.failed)
+
+    def test_followup_reread_still_obeys_shared_read_limit(self):
+        self.model.return_value = plan(done=True)
+        agent = self.agent(secret="fixture", max_reads=1)
+        agent.collect(SEGMENTS, [SEED])
+        self.model.return_value = plan(readEvidenceIds=[FETCHED.id], done=True)
+        followup = {"findingIds": ["F1"], "query": "collections.Iterable removed",
+                    "hosts": ["docs.python.org"], "reason": "缺少原句"}
+        self.assertEqual(agent.collect(SEGMENTS, [], [followup]), [FETCHED])
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertTrue(agent.exhausted)
+
     def test_search_and_planner_limits_are_shared_across_batches(self):
         self.model.side_effect = [plan(f"query {index}") for index in range(10)]
         agent = self.agent(secret="fixture")
