@@ -29,9 +29,22 @@ function describeCheck(state?: CheckState): string {
     case 'failed': return state.message || '检查未完成，请重试。';
     case 'completed': {
       const count = findingCards(state.findings, state.groups).length;
-      const outcome = count && count < state.findings.length
-        ? `有 ${count} 个问题可能需要更新，涉及 ${state.findings.length} 处原文。`
-        : state.findings.length ? `有 ${state.findings.length} 处内容可能需要更新。` : '暂未找到需要更新的证据。';
+      // 较早版本的后端只在说明文字里标记资料不足。
+      const insufficientEvidence = state.insufficientEvidence
+        ?? state.message?.includes('当前片段缺少可核查的版本依据');
+      let outcome: string;
+      if (state.findings.length) {
+        outcome = count < state.findings.length
+          ? `有 ${count} 个问题可能需要更新，涉及 ${state.findings.length} 处原文。`
+          : `有 ${state.findings.length} 处内容可能需要更新。`;
+        if (insufficientEvidence) outcome += '部分内容缺少参考资料，暂时无法判断。';
+      } else if (insufficientEvidence) {
+        outcome = '参考资料不足，暂时无法判断是否需要更新。';
+      } else if (state.insufficientEvidence === false) {
+        outcome = '根据已取得的资料，未发现需要更新的内容。';
+      } else {
+        outcome = '检查已完成，暂未发现有依据的版本问题。';
+      }
       return withReview(state.omittedCharacters ? `${outcome}本次只检查了部分正文。` : outcome);
     }
   }

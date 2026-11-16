@@ -51,6 +51,7 @@ class CheckState(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
     groups: list[IssueGroup] = Field(default_factory=list)
     reviewMessage: str | None = None
+    insufficientEvidence: bool = False
     checked: int = 0
     total: int
 
@@ -218,10 +219,12 @@ class CheckManager:
                 library_context = opening + "\n" + library_context
             workflow = ArticleWorkflow(lambda: self._update(identity), title=request.title)
             findings, seen, notes, checked = [], set(), [], 0
+            insufficient_evidence = False
             for batch in batches:
                 if not self._update(identity, phase="checking", message=f"正在检查第 {checked + 1}–{checked + len(batch)} 段，共 {len(request.segments)} 段…"):
                     return
                 result = workflow.analyze(AnalysisRequest(**context, segments=batch), library_context=library_context)
+                insufficient_evidence = insufficient_evidence or result.insufficientEvidence
                 if result.message and result.message not in notes:
                     notes.append(result.message)
                 for finding in result.findings:
@@ -237,7 +240,8 @@ class CheckManager:
             groups, review_message = workflow.finish(findings, request.segments)
             omitted = f"另有 {request.omittedCharacters} 字符超出文章上限，尚未检查。" if request.omittedCharacters else ""
             message = f"已检查 {checked} 段，找到 {len(findings)} 处有依据的版本提示。{omitted} " + " ".join(notes)
-            self._update(identity, phase="completed", message=message.strip(), groups=groups, reviewMessage=review_message)
+            self._update(identity, phase="completed", message=message.strip(), groups=groups,
+                         reviewMessage=review_message, insufficientEvidence=insufficient_evidence)
         except HTTPException as error:
             self._update(identity, phase="failed", message=str(error.detail))
         except Exception:

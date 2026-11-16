@@ -15,9 +15,21 @@ test('侧栏概括检查结果并提示未覆盖的正文', async () => {
   assert.equal(panel.pageLabel.value, '当前知乎文章');
   assert.equal(panel.checkStatus.value, '有 1 处内容可能需要更新。');
 
-  state = { ...state, findings: [], omittedCharacters: 100 };
+  state = { ...state, findings: [], insufficientEvidence: false, omittedCharacters: 100 };
   await panel.readCheck();
-  assert.equal(panel.checkStatus.value, '暂未找到需要更新的证据。本次只检查了部分正文。');
+  assert.equal(panel.checkStatus.value, '根据已取得的资料，未发现需要更新的内容。本次只检查了部分正文。');
+
+  state = { ...state, insufficientEvidence: true, omittedCharacters: 0 };
+  await panel.readCheck();
+  assert.equal(panel.checkStatus.value, '参考资料不足，暂时无法判断是否需要更新。');
+
+  state = { ...state, insufficientEvidence: undefined, message: '当前片段缺少可核查的版本依据，暂时无法给出勘误建议。' };
+  await panel.readCheck();
+  assert.equal(panel.checkStatus.value, '参考资料不足，暂时无法判断是否需要更新。');
+
+  state = { ...state, insufficientEvidence: true, findings: [finding] };
+  await panel.readCheck();
+  assert.equal(panel.checkStatus.value, '有 1 处内容可能需要更新。部分内容缺少参考资料，暂时无法判断。');
 
   state = { ...state, phase: 'failed', message: '模型服务额度或请求频率受限，请稍后重试。' };
   await panel.readCheck();

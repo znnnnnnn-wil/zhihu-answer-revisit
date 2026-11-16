@@ -83,6 +83,31 @@ class CheckTests(unittest.TestCase):
                 self.assertLessEqual(len(segments), 24)
                 self.assertLessEqual(sum(len(item.text) for item in segments), 16000)
 
+    def test_completion_distinguishes_no_findings_from_insufficient_evidence(self):
+        self.analyze.side_effect = analyze_segments
+        self.classify.return_value = {"findings": []}
+        data = payload(automatic=False)
+        without_evidence = self.start(data)
+        self.assertEqual((without_evidence["phase"], without_evidence["findings"]), ("completed", []))
+        self.assertTrue(without_evidence["insufficientEvidence"])
+        self.classify.assert_not_called()
+
+        data["evidence"] = [{"url": "https://docs.python.org/3/", "excerpt": "Python 3 documentation"}]
+        with_evidence = self.start(data)
+        self.assertEqual((with_evidence["phase"], with_evidence["findings"]), ("completed", []))
+        self.assertFalse(with_evidence["insufficientEvidence"])
+
+        self.classify.return_value = {"findings": [finding("missing").model_dump(mode="json")]}
+        rejected = self.start(data | {"title": "无法定位的候选提醒"})
+        self.assertEqual((rejected["phase"], rejected["findings"]), ("completed", []))
+        self.assertTrue(rejected["insufficientEvidence"])
+
+    def test_completion_preserves_insufficient_evidence_from_earlier_batch(self):
+        self.analyze.side_effect = [AnalysisResponse(insufficientEvidence=True), AnalysisResponse()]
+        state = self.start(payload(25, automatic=False))
+        self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
+        self.assertTrue(state["insufficientEvidence"])
+
     def test_later_batch_uses_library_references_from_earlier_body(self):
         data = payload(count=25, text="A paragraph between code samples.", automatic=False)
         data["segments"][0]["text"] = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})"
