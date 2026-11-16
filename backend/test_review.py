@@ -65,6 +65,47 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(groups[0].suggestion, "PC 1.8 起，等待 6 秒后再使用冲刺。")
         self.assertEqual([item.suggestion for item in self.findings], original_suggestions)
 
+    def test_confirmation_identity_uses_official_attribute_across_model_wording_and_members(self):
+        evidence = record(passages=[TEXT])
+        selector = {"evidenceId": "E1", "quote": "sprint cooldown"}
+        first = self.validate([group(confirmationIdentity=selector)], [evidence])[0]
+        changed = [finding("F1").model_copy(update={"summary": "新的说明", "suggestion": "新的改法"}),
+                   finding("F4", "wait ten seconds"), finding("F5", "cooldown is ten")]
+        proposal = group([item.id for item in changed], subject="Sprint skill", aspect="cooldown duration",
+                         change="10 to 6 seconds", scope="PC v1.8 onwards", summary="Another heading",
+                         suggestion="Another fix", confirmationIdentity={"evidenceId": "E1", "quote": "sprint\n cooldown"},
+                         citations=[{"evidenceId": "E1", "quote": TEXT}])
+        second = self.validate([proposal], [evidence], changed)[0]
+        self.assertNotEqual(first.id, second.id)
+        self.assertEqual(first.confirmationKey, second.confirmationKey)
+
+    def test_confirmation_identity_keeps_different_attributes_in_one_official_sentence_separate(self):
+        evidence = record(passages=[TEXT])
+        cooldown = group(citations=[{"evidenceId": "E1", "quote": TEXT}],
+                         confirmationIdentity={"evidenceId": "E1", "quote": "sprint cooldown"})
+        stamina = group(citations=[{"evidenceId": "E1", "quote": TEXT}],
+                        confirmationIdentity={"evidenceId": "E1", "quote": "Stamina cost"})
+        first = self.validate([cooldown], [evidence])[0]
+        second = self.validate([stamina], [evidence])[0]
+        self.assertNotEqual(first.confirmationKey, second.confirmationKey)
+
+    def test_invalid_confirmation_selector_preserves_group_with_conservative_identity(self):
+        evidence = record(passages=[TEXT])
+        baseline = self.validate([group()], [evidence])[0]
+        for selector in (None, {}, {"evidenceId": "E1", "quote": "invented cooldown"},
+                         {"evidenceId": "unknown", "quote": "sprint cooldown"},
+                         {"evidenceId": "E1", "quote": "Stamina cost"},
+                         {"evidenceId": "E1", "quote": "x" * 2001}):
+            with self.subTest(selector=selector):
+                groups = self.validate([group(confirmationIdentity=selector)], [evidence])
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(groups[0].confirmationKey, baseline.confirmationKey)
+        selector = {"evidenceId": "E1", "quote": "sprint cooldown"}
+        canonical = self.validate([group(confirmationIdentity=selector)], [evidence])[0]
+        self.assertNotEqual(canonical.confirmationKey, baseline.confirmationKey)
+        legacy = self.validate([group(confirmationIdentity=selector)])[0]
+        self.assertEqual(legacy.confirmationKey, baseline.confirmationKey)
+
     def test_optional_invalid_suggestion_does_not_discard_a_valid_group(self):
         for suggestion in (None, " \n ", [], {"fix": "等待 6 秒"}, 42, "x" * 2501):
             with self.subTest(suggestion_type=type(suggestion)):

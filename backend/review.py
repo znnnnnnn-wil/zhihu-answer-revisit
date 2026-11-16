@@ -21,6 +21,7 @@ class GroupProposal(BaseModel):
     suggestion: GroupSuggestion | None = None
     findingIds: list[str] = Field(min_length=2, max_length=80)
     citations: list[EvidenceCitation] = Field(min_length=1, max_length=8)
+    confirmationIdentity: EvidenceCitation | None = None
 
     @field_validator("suggestion", mode="wrap")
     @classmethod
@@ -29,6 +30,14 @@ class GroupProposal(BaseModel):
             return handler(value)
         except ValidationError:
             # A malformed summary of the fixes does not invalidate the grouping.
+            return None
+
+    @field_validator("confirmationIdentity", mode="wrap")
+    @classmethod
+    def discard_invalid_confirmation_identity(cls, value, handler):
+        try:
+            return handler(value)
+        except ValidationError:
             return None
 
 
@@ -67,7 +76,13 @@ REVIEW_PROMPT = """你是独立复核员，检查旧内容的提醒能否由同�
 每组至少两个提醒，只归并能确认由同一项具体变化造成的提醒。原文位置和每处改法
 保持独立；不要改写或删除提醒，不必为单例建立组。同一处原文可能有两个独立问题。
 每组填写subject(对象)、aspect(变化属性)、change(具体前后变化)、scope(适用范围)。
-这四项用于识别同一变化，使用官方资料里的对象和属性原名、前后值及明确版本或平台，保持简洁一致。
+这四项用于解释具体变化，使用官方资料里的对象和属性原名、前后值及明确版本或平台。
+confirmationIdentity 用于跨检查识别同一问题，填写 {"evidenceId":"...","quote":"..."} 或 null。
+quote 必须从某条合法 citations.quote 中逐字摘出具体对象或变化属性的最短连续名称，
+保留官方原名，不翻译或改写。例如 DataFrame.append()、Sprint cooldown、Stamina cost。
+引用里的对象名称已能唯一识别被移除的操作时用对象原名；同一对象有多项变化时必须包含具体属性。
+其所在正文片段和来源版本标题必须能明确区分平台、适用范围和此次变化。只有笼统名称、
+范围冲突、多个变化无法区分，或无法从实际正文确认身份时填 null，不猜测身份。
 summary 用简体中文简述问题。suggestion 用简体中文汇总该组的一份解决办法，合并重复步骤，
 保留不同输入、环境或操作需要的具体写法和适用条件。依据成员已有建议、原文和已核对的来源，
 不要引入无依据的步骤。无法可靠汇总时填 null，保留原文位置和各处建议。
@@ -81,7 +96,8 @@ excerpt的正文引用。origin为provided/builtin/search的材料只能提供�
 需要补证的findingIds、query、hosts和reason，不能创造已检索到的资料。
 只返回JSON：{"groups":[{"subject":"...","aspect":"...","change":"...",
 "scope":"...","summary":"...","affectedVersions":"...","suggestion":"...","findingIds":["...","..."],
-"citations":[{"evidenceId":"...","quote":"..."}]}],
+"citations":[{"evidenceId":"...","quote":"..."}],
+"confirmationIdentity":{"evidenceId":"...","quote":"..."}}],
 "followups":[{"findingIds":["..."],"query":"...","hosts":["..."],"reason":"..."}]}。
 没有可确定的分组或补查项时返回对应空数组。"""
 
@@ -137,6 +153,16 @@ def validate_groups(
                                          group.change.casefold().strip(), group.scope.casefold().strip(),
                                          sorted((str(evidence_map[c.evidenceId].url),
                                                  " ".join(c.quote.split())) for c in group.citations)])
+        selector = group.confirmationIdentity
+        if selector is not None:
+            evidence = evidence_map.get(selector.evidenceId)
+            supported = [citation for citation in group.citations
+                         if citation.evidenceId == selector.evidenceId and quote_exists(selector.quote, citation.quote)]
+            passages = [passage for passage in (evidence.passages or [])
+                        if any(quote_exists(citation.quote, passage) for citation in supported)] if evidence else []
+            if passages:
+                passage = min((" ".join(value.split()) for value in passages), key=lambda value: (len(value), value))
+                change_key = identity("change-", [str(evidence.url), passage, " ".join(selector.quote.split())])
         groups.append(IssueGroup(id=group_id, summary=group.summary, affectedVersions=group.affectedVersions,
                                  suggestion=group.suggestion, findingIds=members, citations=group.citations,
                                  confirmationKey=change_key))
