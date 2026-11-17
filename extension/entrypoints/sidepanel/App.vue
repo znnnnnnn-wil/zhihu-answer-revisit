@@ -11,7 +11,7 @@ import type { FactCheck, Finding } from '../../src/types';
 
 const session = usePageSession();
 const {
-  page, serviceUrl, findings, factChecks, selectedFactId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  page, serviceUrl, findings, unverifiedVersionFindings, factChecks, selectedFactId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
   refresh, readCheck, analyze, stopAnalysis, reloadPage,
 } = session;
 const {
@@ -36,6 +36,11 @@ function onFindingCardClick(finding: Finding) {
 
 function factLocationFailed(fact: FactCheck) {
   return fact.occurrences.some(item => unlocatedFinding.value === item);
+}
+
+function factEvidenceQuotes(fact: FactCheck) {
+  if (fact.evidenceQuotes?.length) return [...new Set(fact.evidenceQuotes)];
+  return fact.evidenceQuote ? [fact.evidenceQuote] : [];
 }
 
 watch(selectedFactId, async id => {
@@ -117,7 +122,7 @@ watch(selectedFactId, async id => {
           class="card fact-card" :class="{ 'fact-problem': fact.verdict === 'contradicted' }">
           <strong>{{ fact.statement }}</strong>
           <p class="fact-explanation">{{ fact.explanation }}</p>
-          <blockquote v-if="fact.evidenceQuote">{{ fact.evidenceQuote }}</blockquote>
+          <blockquote v-for="quote in factEvidenceQuotes(fact)" :key="quote">{{ quote }}</blockquote>
           <a v-if="safeLink(fact.evidenceUrl ?? '')" :href="safeLink(fact.evidenceUrl ?? '')"
             target="_blank" rel="noopener noreferrer">查看参考来源 ↗</a>
           <div class="fact-locations">
@@ -130,6 +135,15 @@ watch(selectedFactId, async id => {
           <p v-if="factLocationFailed(fact)" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
         </article>
       </component>
+
+      <details v-if="unverifiedVersionFindings.length" class="fact-group">
+        <summary>暂无法核实的版本内容（{{ unverifiedVersionFindings.length }}）</summary>
+        <article v-for="item in unverifiedVersionFindings" :key="item.id ?? item.segmentId + item.quote" class="card fact-card">
+          <blockquote>{{ item.quote }}</blockquote>
+          <button class="link member-location" type="button" @click="locateFinding(item)">定位原文</button>
+          <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
+        </article>
+      </details>
 
       <section v-if="confirmationCards.length">
         <h2>版本提醒</h2>

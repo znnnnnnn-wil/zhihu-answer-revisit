@@ -29,6 +29,9 @@ function describeCheck(state?: CheckState): string {
     case 'failed': return state.message || '检查未完成，请重试。';
     case 'completed': {
       const count = findingCards(state.findings, state.groups).length;
+      const unverifiedVersionCount = state.unverifiedVersionFindings?.length ?? 0;
+      const unverifiedVersionNote = unverifiedVersionCount
+        ? `有 ${unverifiedVersionCount} 处版本内容暂无法核实。` : '';
       // 较早版本的后端只在说明文字里标记资料不足。
       const insufficientEvidence = state.insufficientEvidence
         ?? state.message?.includes('当前片段缺少可核查的版本依据');
@@ -38,6 +41,8 @@ function describeCheck(state?: CheckState): string {
           ? `有 ${count} 个问题可能需要更新，涉及 ${state.findings.length} 处原文。`
           : `有 ${state.findings.length} 处内容可能需要更新。`;
         if (insufficientEvidence) outcome += '部分内容缺少参考资料，暂时无法判断。';
+      } else if (unverifiedVersionCount) {
+        outcome = '';
       } else if (insufficientEvidence) {
         outcome = '参考资料不足，暂时无法判断是否需要更新。';
       } else if (state.insufficientEvidence === false) {
@@ -55,7 +60,8 @@ function describeCheck(state?: CheckState): string {
         const coverage = state.factCoverageLimited ? '部分内容未完成事实核查。' : '';
         outcome = summary + versionNote + coverage;
       }
-      return withReview(state.omittedCharacters ? `${outcome}本次只检查了部分正文。` : outcome);
+      const coverage = state.omittedCharacters ? '本次只检查了部分正文。' : '';
+      return withReview(outcome + unverifiedVersionNote + coverage);
     }
   }
 }
@@ -66,6 +72,7 @@ export function usePageSession(client = browser) {
   const serviceUrl = ref(DEFAULT_BACKEND_URL);
   const findings = ref<Finding[]>([]);
   const groups = ref<IssueGroup[]>([]);
+  const unverifiedVersionFindings = ref<Finding[]>([]);
   const factChecks = ref<FactCheck[]>([]);
   const selectedFactId = ref('');
   const checkId = ref('');
@@ -107,6 +114,7 @@ export function usePageSession(client = browser) {
     busy.value = false;
     findings.value = [];
     groups.value = [];
+    unverifiedVersionFindings.value = [];
     factChecks.value = [];
     selectedFactId.value = '';
     checkId.value = '';
@@ -125,6 +133,7 @@ export function usePageSession(client = browser) {
     const checking = isActiveCheck(state);
     findings.value = checking ? [] : state?.findings ?? [];
     groups.value = checking ? [] : state?.groups ?? [];
+    unverifiedVersionFindings.value = state?.phase === 'completed' ? state.unverifiedVersionFindings ?? [] : [];
     factChecks.value = state?.phase === 'completed' ? state.factChecks ?? [] : [];
     checkId.value = state?.id ?? '';
     busy.value = checking;
@@ -173,6 +182,7 @@ export function usePageSession(client = browser) {
     if (!extracted) {
       findings.value = [];
       groups.value = [];
+      unverifiedVersionFindings.value = [];
       factChecks.value = [];
       checkId.value = '';
       checkStatus.value = '';
@@ -198,6 +208,7 @@ export function usePageSession(client = browser) {
     busy.value = true;
     findings.value = [];
     groups.value = [];
+    unverifiedVersionFindings.value = [];
     factChecks.value = [];
     selectedFactId.value = '';
     checkId.value = '';
@@ -287,7 +298,7 @@ export function usePageSession(client = browser) {
     analysisStarts.clear();
   });
 
-  return { page, activeTabId, serviceUrl, findings, groups, factChecks, selectedFactId, checkId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  return { page, activeTabId, serviceUrl, findings, groups, unverifiedVersionFindings, factChecks, selectedFactId, checkId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
     refresh, readCheck, analyze, stopAnalysis, reloadPage, capture, isCurrent, isAnalysisCurrent,
     onReset(listener: () => void) { resets.add(listener); },
     onPageLoaded(listener: PageLoaded) { pageLoads.add(listener); },

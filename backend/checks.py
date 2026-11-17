@@ -19,7 +19,7 @@ from .evidence import Evidence, article_library_context
 from .fact_check import FactCheck, check_facts
 from .source import ZhihuSource
 from .grounding import IssueGroup
-from .workflow import ArticleWorkflow
+from .workflow import ArticleWorkflow, VersionReview
 
 
 TITLE_SEGMENT_ID = "revisit-title"
@@ -229,14 +229,16 @@ class CheckManager:
             if len(batches) > 1:
                 opening = "\n".join(item.text[:300] for item in request.segments[:4])
                 library_context = opening + "\n" + library_context
-            workflow = ArticleWorkflow(lambda: self._update(identity), title=request.title)
-            findings, seen, notes, checked = [], set(), [], 0
+            workflow = ArticleWorkflow(lambda: self._update(identity), title=request.title,
+                                       target_environment=request.targetEnvironment or "")
+            candidates, seen, notes, checked = [], set(), [], 0
             insufficient_evidence = False
             all_segment_ids = {segment.id for segment in request.segments}
             version_scan_started = False
+            version_review = VersionReview()
 
             def resolve_version_findings(segment_ids: set[str]) -> list[Finding]:
-                nonlocal checked, insufficient_evidence, version_scan_started
+                nonlocal checked, insufficient_evidence, version_scan_started, version_review
                 version_scan_started = True
                 if request.errorReport or request.targetEnvironment or request.evidence:
                     segment_ids = all_segment_ids
@@ -247,7 +249,7 @@ class CheckManager:
                     message = ("正在核查原文中的版本变化…" if request.checkFacts else
                                f"正在检查第 {checked + 1}–{checked + len(batch)} 段，共 {len(request.segments)} 段…")
                     if not self._update(identity, phase="checking", message=message):
-                        return findings
+                        return []
                     try:
                         result = workflow.analyze(AnalysisRequest(**context, segments=batch), library_context=library_context)
                     except HTTPException:
@@ -265,13 +267,16 @@ class CheckManager:
                     for finding in result.findings:
                         if finding.id not in seen:
                             seen.add(finding.id)
-                            findings.append(finding)
+                            candidates.append(finding)
                     checked += len(batch)
-                    if not self._update(identity, checked=checked, findings=list(findings)):
-                        return findings
+                    if not self._update(identity, checked=checked):
+                        return []
+                if not self._update(identity, message="正在复核版本依据并整理重复提醒…"):
+                    return []
+                version_review = workflow.finish(candidates, request.segments)
                 if request.checkFacts:
-                    self._update(identity, message="正在复核查到的来源…")
-                return findings
+                    self._update(identity, message="正在复核查到的事实来源…")
+                return version_review.findings
 
             fact_checks, fact_coverage_limited = None, False
             if request.checkFacts:
@@ -290,18 +295,18 @@ class CheckManager:
                 checked = len(request.segments)
             else:
                 resolve_version_findings(all_segment_ids)
-            if not self._update(identity, message="正在复核依据并整理重复提醒…"):
-                return
-            groups, review_message = workflow.finish(findings, request.segments)
+            findings, groups = version_review.findings, version_review.groups
             if fact_checks:
                 replaced = {item for fact in fact_checks for item in fact.replacesFindingIds}
                 findings = [finding for finding in findings if finding.id not in replaced]
                 groups = [group for group in groups if not replaced.intersection(group.findingIds)]
             omitted = f"另有 {request.omittedCharacters} 字符超出文章上限，尚未检查。" if request.omittedCharacters else ""
-            message = f"已检查 {checked} 段，找到 {len(findings)} 处有依据的版本提示。{omitted} " + " ".join(notes)
+            unresolved = f"另有 {len(version_review.pending)} 处版本提醒暂无法核实。" if version_review.pending else ""
+            message = f"已检查 {checked} 段，确认 {len(findings)} 处版本问题。{unresolved}{omitted} " + " ".join(notes)
             self._update(identity, phase="completed", message=message.strip(), checked=checked, groups=groups,
-                         reviewMessage=review_message, insufficientEvidence=insufficient_evidence,
-                         findings=findings, factChecks=fact_checks, factCoverageLimited=fact_coverage_limited)
+                         reviewMessage=version_review.message, insufficientEvidence=insufficient_evidence,
+                         findings=findings, unverifiedVersionFindings=version_review.pending,
+                         factChecks=fact_checks, factCoverageLimited=fact_coverage_limited)
         except HTTPException as error:
             self._update(identity, phase="failed", message=str(error.detail))
         except Exception:

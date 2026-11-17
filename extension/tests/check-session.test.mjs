@@ -62,6 +62,28 @@ test('侧栏等待整篇复核结束后直接展示最终分组', async () => {
   }
 });
 
+test('未复核的版本候选仅在终态单独显示，并在切换服务时清除', async () => {
+  const h = harness();
+  const send = h.browser.tabs.sendMessage;
+  let state = { id: 'task', phase: 'checking', findings: [],
+    unverifiedVersionFindings: [finding], insufficientEvidence: false };
+  h.browser.tabs.sendMessage = (tabId, message) => message.type === 'check-state'
+    ? Promise.resolve({ url, serviceUrl: A, state }) : send(tabId, message);
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  assert.equal(panel.unverifiedVersionFindings.value.length, 0);
+  state = { ...state, phase: 'completed', reviewMessage: '版本复核超时。' };
+  await panel.readCheck();
+  assert.equal(panel.confirmationCards.value.length, 0);
+  assert.equal(panel.unverifiedVersionFindings.value[0].quote, finding.quote);
+  assert.equal(panel.checkStatus.value, '有 1 处版本内容暂无法核实。版本复核超时。');
+  state = { ...state, factChecks: [] };
+  await panel.readCheck();
+  assert.match(panel.checkStatus.value, /版本内容暂无法核实/);
+  h.change(B);
+  await flush();
+  assert.equal(panel.unverifiedVersionFindings.value.length, 0);
+});
+
 test('正文等待终态再标记本次提醒，并保留停止或失败前已经找到的位置', async () => {
   for (const phase of ['completed', 'stopped', 'failed']) {
     const h = harness();

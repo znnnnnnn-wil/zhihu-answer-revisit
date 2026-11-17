@@ -7,9 +7,10 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend import checks, llm, workflow
+from backend import checks, llm, review, workflow
 from backend.analysis import AnalysisResponse, Finding
 from backend.fact_check import FactCheck, Occurrence
+from backend.grounding import EvidenceRecord
 from backend.main import create_app
 
 
@@ -104,14 +105,24 @@ class FactCheckLifecycleTests(unittest.TestCase):
     def test_confirmed_duplicate_replaces_version_card_and_retains_locations(self):
         finding = Finding(segmentId="1", quote="主队以三比一获胜", summary="旧提醒",
             affectedVersions="2026", suggestion="核对比分", evidenceUrl="https://lolesports.com/")
-        self.version.return_value = AnalysisResponse(findings=[finding])
+        record = EvidenceRecord(id="official-score", url=finding.evidenceUrl, origin="fetched",
+                                excerpt="The series ended 3–2.")
+        def analyze(flow, _request, **_context):
+            flow.records[record.id] = record
+            return AnalysisResponse(findings=[finding])
+        decision = review.ReviewDecision(verdicts=[
+            review.FindingVerdict(findingId=finding.id, verdict="confirmed", fragmentIds=[1], actual="3–1", expected="3–2"),
+        ])
         fact = FactCheck(id="fact", statement="赛果", verdict="contradicted", explanation="新的核查结论",
             occurrences=[Occurrence(segmentId="1", quote=finding.quote)],
             replacesFindingIds=[finding.id])
         self.selected_versions = {"1"}
         self.fact_result = [fact], False
-        state = self.client.post("/api/checks", json=self.payload).json()
+        with patch.object(workflow.ArticleWorkflow, "analyze", analyze), \
+             patch.object(workflow, "review_findings", return_value=decision):
+            state = self.client.post("/api/checks", json=self.payload).json()
         self.assertEqual(state["findings"], [])
+        self.assertEqual(state["unverifiedVersionFindings"], [])
         self.assertEqual(state["factChecks"][0]["occurrences"], [{"segmentId": "1", "quote": finding.quote}])
         self.assertNotIn("replacesFindingIds", state["factChecks"][0])
         self.assertEqual(self.known_findings, [finding])
