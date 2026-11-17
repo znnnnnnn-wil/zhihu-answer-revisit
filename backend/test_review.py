@@ -179,13 +179,90 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 review.review_findings(self.findings, [record()], [], settings=("base", "key", "model"))
 
-    def test_budget_overflow_and_singleton_skip_model_without_dropping_findings(self):
+    def test_budget_overflow_and_empty_input_skip_model(self):
         with patch.object(llm, "model_response") as model:
-            self.assertEqual(review.review_findings(self.findings[:1], [record()], []).groups, [])
+            self.assertEqual(review.review_findings([], [record()], []).groups, [])
             self.assertEqual(review.review_findings(self.findings * 30, [record()], []).groups, [])
             huge = [record().model_copy(update={"excerpt": "x" * 80001})]
-            self.assertEqual(review.review_findings(self.findings, huge, []).groups, [])
+            segments = [Segment(id=str(index), text="x" * 6000) for index in range(14)]
+            self.assertEqual(review.review_findings(self.findings, huge, segments).groups, [])
             model.assert_not_called()
+
+    def test_singleton_reads_user_environment_and_numbered_source_body(self):
+        evidence = record(passages=["sprint.cooldown\nSprint cooldown changed from 10 to 6 seconds."])
+        decision = review.ReviewDecision(verdicts=[review.FindingVerdict(
+            findingId=self.findings[0].id, verdict="confirmed", fragmentIds=[1], actual="10", expected="6")])
+        segments = [Segment(id="step", text="click sprint; cooldown 10")]
+        with patch.object(llm, "model_response", return_value=decision) as model:
+            result = review.review_findings(self.findings[:1], [evidence], segments, settings=("base", "key", "model"),
+                                            target_environment="PC 1.8")
+        payload = model.call_args.args[-1]
+        self.assertEqual(payload["targetEnvironment"], "PC 1.8")
+        self.assertNotIn("summary", payload["findings"][0])
+        self.assertNotIn("suggestion", payload["findings"][0])
+        self.assertEqual(payload["evidence"][0]["fragments"], [
+            {"id": 1, "text": "Sprint cooldown changed from 10 to 6 seconds."}])
+        confirmed, pending, citations = review.validate_findings(result, self.findings[:1], [evidence], segments)
+        self.assertEqual(confirmed, self.findings[:1])
+        self.assertEqual(pending, [])
+        self.assertEqual(citations[self.findings[0].id][0].quote, "Sprint cooldown changed from 10 to 6 seconds.")
+
+    def test_short_request_ids_restore_verdicts_groups_and_followups(self):
+        response = review.ReviewDecision.model_validate({
+            "verdicts": [{"findingId": "F1", "verdict": "confirmed", "fragmentIds": [1],
+                          "actual": "10", "expected": "6"}],
+            "groups": [{**group(), "findingIds": ["F1", "F2"]}],
+            "followups": [{"findingIds": ["F3"], "query": "PC scope", "hosts": ["game.example"],
+                          "reason": "缺少平台说明"}],
+        })
+        with patch.object(llm, "model_response", return_value=response) as model:
+            result = review.review_findings(self.findings, [record()], [], settings=("base", "key", "model"))
+        self.assertEqual([item["id"] for item in model.call_args.args[-1]["findings"]], ["F1", "F2", "F3"])
+        self.assertEqual(result.verdicts[0].findingId, self.findings[0].id)
+        self.assertEqual(result.groups[0].findingIds, [item.id for item in self.findings[:2]])
+        self.assertEqual(result.followups[0].findingIds, [self.findings[2].id])
+
+    def test_invalid_or_unresolved_verdict_keeps_candidate_pending(self):
+        item = self.findings[0]
+        segments = [Segment(id="step", text="cooldown 10")]
+        valid = {"findingId": item.id, "verdict": "confirmed", "fragmentIds": [1], "actual": "10", "expected": "6"}
+        wrong_source = EvidenceRecord(id="E2", url="https://game.example/console/1.8", excerpt=TEXT, origin="fetched")
+        followup = {"findingIds": [item.id], "query": "PC 1.8", "reason": "无法判断版本范围", "hosts": ["game.example"]}
+        cases = [
+            ({"verdicts": []}, [record()], segments),
+            ({"verdicts": [valid, {**valid, "verdict": "dismissed", "fragmentIds": []}]}, [record()], segments),
+            ({"verdicts": [valid, {**valid, "verdict": "unexpected"}]}, [record()], segments),
+            ({"verdicts": [{**valid, "fragmentIds": [True]}]}, [record()], segments),
+            ({"verdicts": [{**valid, "fragmentIds": [1, 5]}]}, [record()], segments),
+            ({"verdicts": [{**valid, "expected": "no performance improvement"}]}, [record()], segments),
+            ({"verdicts": [valid]}, [record(origin="search"), wrong_source], segments),
+            ({"verdicts": [valid]}, [record(passages=[])], segments),
+            ({"verdicts": [valid]}, [record()], [Segment(id="not-step", text="cooldown 10")]),
+            ({"verdicts": [valid], "followups": [followup]}, [record()], segments),
+        ]
+        for response, records, original in cases:
+            with self.subTest(response=response, records=records, original=original):
+                decision = review.ReviewDecision.model_validate(response)
+                self.assertEqual(review.validate_findings(decision, [item], records, original), ([], [item], {}))
+
+    def test_only_confirmed_members_can_supply_group_citations(self):
+        first, second, correct = self.findings
+        segments = [Segment(id="step", text="cooldown 10, wait 10, stamina 20")]
+        evidence = record(passages=["Sprint cooldown changed from 10 to 6 seconds."])
+        decision = review.ReviewDecision.model_validate({
+            "verdicts": [
+                {"findingId": first.id, "verdict": "confirmed", "fragmentIds": [1], "actual": "10", "expected": "6"},
+                {"findingId": second.id, "verdict": "confirmed", "fragmentIds": [1], "actual": "10", "expected": "6"},
+                {"findingId": correct.id, "verdict": "dismissed", "fragmentIds": []},
+            ],
+            "groups": [group(citations=[{"evidenceId": "invented", "quote": "invented"}]), group(["F2", "F3"])],
+        })
+        confirmed, pending, citations = review.validate_findings(decision, self.findings, [evidence], segments)
+        self.assertEqual(confirmed, [first, second])
+        self.assertEqual(pending, [])
+        groups = review.validate_groups(decision, confirmed, [evidence], support_by_finding_id=citations)
+        self.assertEqual([item.findingIds for item in groups], [[first.id, second.id]])
+        self.assertEqual([item.quote for item in groups[0].citations], ["Sprint cooldown changed from 10 to 6 seconds."])
 
 
 if __name__ == "__main__":
