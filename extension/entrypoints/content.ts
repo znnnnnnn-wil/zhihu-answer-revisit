@@ -5,7 +5,7 @@ import { sendRuntimeMessage } from '../src/messaging';
 import { groupCorrections } from '../src/corrections';
 import { createCheckRunner } from '../src/check-runner';
 import { AUTO_CHECK_KEY, BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../src/backend-config';
-import type { PageContent, SharedCorrection } from '../src/protocol';
+import type { FactCheck, PageContent, SharedCorrection } from '../src/protocol';
 import '../src/markers.css';
 
 const markerSelector = '[data-zhihu-revisit-marker]';
@@ -13,6 +13,8 @@ const markerSelector = '[data-zhihu-revisit-marker]';
 function extractPage(url: string, prioritizeSelection = true, targets?: Map<string, HTMLElement>): PageContent {
   const selectionText = prioritizeSelection ? window.getSelection()?.toString().trim().slice(0, 6000) ?? '' : '';
   const blocks = readContentRuns();
+  const heading = document.querySelector<HTMLElement>('h1');
+  if (heading) targets?.set('revisit-title', heading);
   const normalizedSelection = selectionText.replace(/\s+/g, ' ');
   const selectedIndex = normalizedSelection
     ? blocks.findIndex(({ text }) => text.replace(/\s+/g, ' ').includes(normalizedSelection))
@@ -60,6 +62,7 @@ export default defineContentScript({
     let pageUrl = location.href;
     let diagnosisSelection = '';
     let findings: SharedCorrection[] = [];
+    let factChecks: FactCheck[] = [];
     let serviceGeneration = 0;
     let autoEnabled = false;
     let automaticRun = false;
@@ -74,6 +77,7 @@ export default defineContentScript({
       if (disposed) return;
       if (!state) checkTargets.clear();
       const visibleFindings = isActiveCheck(state) ? [] : state?.findings ?? [];
+      factChecks = isActiveCheck(state) ? [] : state?.factChecks ?? [];
       findings = visibleFindings.map((finding, index) => ({
         ...finding, id: 'preview-' + index, sourceUrl: location.href,
       }));
@@ -105,14 +109,26 @@ export default defineContentScript({
         automaticRun = true;
         checkTargets = targets;
         void checks.start({ sourceUrl: page.url, title, segments: page.segments,
-          automatic: true, omittedCharacters: page.omittedCharacters }, serviceUrl);
+          automatic: true, checkFacts: true, omittedCharacters: page.omittedCharacters }, serviceUrl);
       }, 1200);
     }
 
     function render() {
-      renderCorrections(groupCorrections(findings).map(group => group.correction), correction => {
+      const factMarkers = factChecks.filter(item => item.verdict === 'contradicted' && item.evidenceUrl)
+        .flatMap(item => item.occurrences.map((occurrence, index) => ({
+          ...occurrence, id: `fact-${item.id}-${index}`, factId: item.id, sourceUrl: location.href,
+          summary: item.explanation, affectedVersions: '', suggestion: item.explanation,
+          evidenceUrl: item.evidenceUrl!,
+        })));
+      renderCorrections([...groupCorrections(findings).map(group => group.correction), ...factMarkers], correction => {
+        const fact = factMarkers.find(marker => marker.id === correction.id);
+        if (fact) {
+          void sendRuntimeMessage({ type: 'open-fact-check', id: fact.factId,
+            checkId: checks.state()!.id, serviceUrl }).catch(console.warn);
+          return;
+        }
         void sendRuntimeMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
-      });
+      }, factMarkers.map(marker => ({ id: marker.id, target: checkTargets.get(marker.segmentId) })));
     }
 
     async function refresh() {
@@ -149,7 +165,7 @@ export default defineContentScript({
         return element?.closest('.RichText, article, [itemprop="articleBody"]');
       });
       if (relevant) scheduleAutomaticCheck(bodyChanged);
-      if (!relevant || !findings.length) return;
+      if (!relevant || (!findings.length && !factChecks.length)) return;
       clearTimeout(renderTimer);
       renderTimer = window.setTimeout(render, 150);
     });
@@ -208,6 +224,7 @@ export default defineContentScript({
         automaticRun = false;
         checkTargets = targets;
         void checks.start({ sourceUrl: page.url, title: page.title.slice(0, 500), automatic: false,
+          checkFacts: true,
           segments: message.context.errorReport && matching.length ? matching : page.segments,
           omittedCharacters: page.omittedCharacters, ...message.context }, serviceUrl);
         respond({ started: true });
@@ -221,11 +238,15 @@ export default defineContentScript({
       }
       if (message.type === 'locate-finding') {
         const state = checks.state();
+        const factLocation = state?.factChecks?.some(item => item.occurrences.some(
+          occurrence => occurrence.segmentId === message.segmentId && occurrence.quote === message.quote));
         const current = message.url === location.href && message.serviceUrl === serviceUrl
           && !!state && state.id === message.checkId
-          && state.findings.some(finding => finding.segmentId === message.segmentId && finding.quote === message.quote);
+          && (state.findings.some(finding => finding.segmentId === message.segmentId && finding.quote === message.quote)
+            || factLocation)
+          && (!factLocation || checkTargets.has(message.segmentId));
         respond({ located: current && locateCorrection({ sourceUrl: message.url, quote: message.quote },
-          checkTargets.get(message.segmentId)) });
+          checkTargets.get(message.segmentId), !!factLocation) });
       }
       if (message.type === 'refresh-corrections') {
         void refresh().then(() => respond({ refreshed: true }));

@@ -216,7 +216,9 @@ export function findCorrectionTarget(correction: OriginalQuote, root: Document =
   if (!source || !quote) return null;
   const blocks = contentBlocks(root, source);
   if (preferredTarget) {
-    return blocks.includes(preferredTarget) && blockText(preferredTarget).includes(quote) ? preferredTarget : null;
+    const heading = root.querySelector('h1');
+    return (blocks.includes(preferredTarget) || preferredTarget === heading)
+      && preferredTarget.isConnected && blockText(preferredTarget).includes(quote) ? preferredTarget : null;
   }
   let matches = blocks.filter(block => blockText(block).includes(quote));
   if (!matches.length) {
@@ -282,12 +284,14 @@ function findQuoteRange(block: HTMLElement, quote: string): Range | null {
   return ambiguous ? null : match;
 }
 
-export function locateCorrection(correction: OriginalQuote, preferredTarget?: HTMLElement): boolean {
+export function locateCorrection(correction: OriginalQuote, preferredTarget?: HTMLElement, exact = false): boolean {
   const target = findCorrectionTarget(correction, document, preferredTarget);
   if (!target) return false;
   const view = target.ownerDocument.defaultView;
   const behavior = view?.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
-  const line = findQuoteRange(target, correction.quote)?.getClientRects()[0];
+  const range = findQuoteRange(target, correction.quote);
+  if (exact && !range) return false;
+  const line = range?.getClientRects()[0];
   if (view && line?.height) {
     view.scrollBy({ top: line.top - view.innerHeight / 2, behavior });
   } else {
@@ -301,17 +305,21 @@ const highlightName = 'zhihu-revisit-quote';
 const fallbackClass = 'zhihu-revisit-highlight-block';
 let highlightedBlocks = new Set<HTMLElement>();
 
-export function renderCorrections(corrections: Correction[], onSelect: (item: Correction) => void): number {
+export function renderCorrections(corrections: Correction[], onSelect: (item: Correction) => void,
+                                 positions: { id: string; target?: HTMLElement }[] = []): number {
   const rendered = new Set<string>();
   const registry = globalThis.CSS?.highlights;
   const highlight = registry && typeof Highlight === 'function' ? new Highlight() : undefined;
   const fallbackBlocks = new Set<HTMLElement>();
   for (const correction of corrections) {
     if (rendered.has(correction.id)) continue;
-    const target = findCorrectionTarget(correction);
+    const position = positions.find(item => item.id === correction.id);
+    if (position && !position.target) continue;
+    const target = findCorrectionTarget(correction, document, position?.target);
     if (!target) continue;
 
-    const range = highlight ? findQuoteRange(target, correction.quote) : null;
+    const range = highlight || position ? findQuoteRange(target, correction.quote) : null;
+    if (position && !range) continue;
     if (highlight && range) highlight.add(range);
     else fallbackBlocks.add(target);
 
@@ -323,7 +331,7 @@ export function renderCorrections(corrections: Correction[], onSelect: (item: Co
       button.type = 'button';
       button.className = 'zhihu-revisit-marker';
       button.dataset.zhihuRevisitMarker = correction.id;
-      button.textContent = '有更新';
+      button.textContent = position ? '核查提示' : '有更新';
       if (target.tagName === 'LI') target.append(button);
       else target.after(button);
       markers.set(correction.id, { button, target });

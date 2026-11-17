@@ -32,6 +32,18 @@ export interface Finding {
   evidenceUrl: string;
 }
 
+export type FactOccurrence = Pick<Finding, 'segmentId' | 'quote'>;
+
+export interface FactCheck {
+  id: string;
+  statement: string;
+  verdict: 'supported' | 'contradicted' | 'unverified';
+  explanation: string;
+  occurrences: FactOccurrence[];
+  evidenceUrl?: string | null;
+  evidenceQuote?: string | null;
+}
+
 export interface AnalysisResult {
   findings: Finding[];
   groups?: IssueGroup[];
@@ -92,6 +104,7 @@ export interface DiagnosisResult {
 export interface CheckInput extends AnalysisRequest {
   title: string;
   automatic: boolean;
+  checkFacts?: boolean;
   omittedCharacters?: number;
 }
 
@@ -99,6 +112,8 @@ export interface CheckState extends AnalysisResult {
   id: string;
   reviewMessage?: string | null;
   insufficientEvidence?: boolean;
+  factChecks?: FactCheck[] | null;
+  factCoverageLimited?: boolean;
   phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';
   message: string;
   checked: number;
