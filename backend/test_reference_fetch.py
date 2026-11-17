@@ -114,6 +114,19 @@ class ReferenceFetchTests(unittest.TestCase):
             "https://official.game.test/schedule", "https://official.game.test/other"])
         self.assertEqual(self.connection.call_count, 2)
 
+    def test_html_table_preserves_columns_and_rows(self):
+        html = (
+            "<table><tr><th>RANKING</th><th>NOC</th><th>GOLD</th>"
+            "<th>SILVER</th><th>BRONZE</th><th>TOTAL</th></tr>"
+            "<tr><td>2nd</td><td>People's Republic of China</td><td>40</td>"
+            "<td>27</td><td>24</td><td>91</td></tr></table>"
+        )
+        excerpt, _ = fetch._excerpt(html, True, "", "", "medal", 5)
+        self.assertEqual(excerpt.splitlines(), [
+            "RANKING NOC GOLD SILVER BRONZE TOTAL",
+            "2nd People's Republic of China 40 27 24 91",
+        ])
+
     def test_plain_text_does_not_invent_links(self):
         self.connection.return_value.getresponse.return_value = Response(
             '<a href="https://docs.python.org/fake">Plain text example</a>')
@@ -247,6 +260,37 @@ class ReferenceFetchTests(unittest.TestCase):
         ]
         self.assertEqual(str(self.read().url), "https://pandas.pydata.org/release")
         self.assertEqual(self.dns.call_count, 2)
+
+    def test_python_docs_redirect_keeps_original_fragment_and_large_page_section(self):
+        source = "https://docs.python.org/3/library/stdtypes.html#set-types-set-frozenset"
+        destination = "https://docs.python.org/3/builtins/stdtypes.html"
+        html = ("<title>Built-in Types</title><h2>Lists</h2><p>"
+                + "Unrelated list.append documentation. " * 1000
+                + '</p><h2 id="set-types-set-frozenset">Set Types</h2>'
+                + '<p>Set objects provide the following operations.</p><p>set.add(elem)</p>'
+                + '<p>Add element elem to the set.</p><h2 id="mapping-types-dict">Mappings</h2>'
+                + '<p>Unrelated mapping methods.</p>')
+        self.connection.return_value.getresponse.side_effect = [
+            Response(status=301, Location="/3/builtins/stdtypes.html"), Response(html, mime="text/html"),
+        ]
+        record = fetch.fetch_reference(Evidence(url=source, excerpt="Python set methods"),
+                                       "Python set append add", context_blocks=5)
+        self.assertEqual(str(record.url), destination + "#set-types-set-frozenset")
+        self.assertIn("set.add(elem)", record.excerpt)
+        self.assertNotIn("Unrelated list.append", record.excerpt)
+        self.assertNotIn("Unrelated mapping methods", record.excerpt)
+        self.assertEqual(self.connection.return_value.request.call_args.args[:2],
+                         ("GET", "/3/builtins/stdtypes.html"))
+        self.assertEqual(self.dns.call_count, 2)
+
+    def test_redirect_explicit_fragment_overrides_or_clears_original_fragment(self):
+        for location, expected in (("/replacement#other", "https://docs.python.org/replacement#other"),
+                                   ("/replacement#", "https://docs.python.org/replacement")):
+            with self.subTest(location=location):
+                self.connection.return_value.getresponse.side_effect = [
+                    Response(status=302, Location=location), Response(),
+                ]
+                self.assertEqual(str(self.read(URL + "#original").url), expected)
 
     def test_rejects_redirects_to_untrusted_host_private_ip_or_http(self):
         for target in ("https://evil.test/a", "http://docs.python.org/a", "https://docs.python.org:8443/a"):

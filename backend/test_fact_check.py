@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from backend import fact_check
 from backend.analysis import Finding, Segment
@@ -72,6 +73,42 @@ class FactCheckTests(unittest.TestCase):
         checks, limited = self.run_check()
         self.assertEqual((checks, limited), ([], False))
         self.sources.assert_called_once()
+
+    def test_numeric_medal_claim_values_reach_source_lookup_and_review(self):
+        text = "This year, Chinese athletes won 40 gold medals, 27 silver medals, and 24 bronze medals."
+        self.batches = [[Segment(id="china-medals", text=text)]]
+        counts = (("gold", 40), ("silver", 27), ("bronze", 24))
+        candidates = [claim("china-medals", text, statement=f"China won {count} {kind} medals at Paris 2024",
+                            subject="China", property=f"{kind} medals", value=count, scope="Paris 2024",
+                            query=f"Paris 2024 China {kind} medals") for kind, count in counts]
+        official = EvidenceRecord(id="olympic-medals", url="https://olympics.com/paris-2024/medals",
+                                  excerpt="China won 40 gold, 27 silver and 24 bronze medals.", origin="fetched")
+        self.sources.side_effect = lambda query, *_args, **_options: [official] if "gold" in query else []
+        reviewed = []
+
+        def complete(_base, _key, _model, prompt, payload, **_options):
+            if prompt == fact_check.EXTRACT_PROMPT:
+                return {"claims": candidates}
+            reviewed.append(payload["statement"])
+            return verdict(verdict="supported", evidenceId=official.id, evidenceQuote=official.excerpt,
+                           explanation="与官方奖牌统计一致。")
+
+        self.complete.side_effect = complete
+        checks, limited = fact_check.check_facts(self.batches, title="2024 巴黎奥运会")
+        self.assertFalse(limited)
+        self.assertEqual([item.verdict for item in checks], ["supported"] * 3)
+        self.assertCountEqual(reviewed, [candidate["statement"] for candidate in candidates])
+        self.assertEqual(self.sources.call_count, 3)
+        self.assertEqual([fact_check.Claim.model_validate(candidate).value for candidate in candidates],
+                         ["40", "27", "24"])
+
+    def test_numeric_claim_value_normalization_keeps_invalid_types_rejected(self):
+        self.assertEqual(fact_check.Claim.model_validate(claim(value=2.5)).value, "2.5")
+        self.assertEqual(fact_check.Claim.model_validate(claim(value=False)).value, "false")
+        for invalid in ([], {}, float("inf"), float("-inf"), float("nan")):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValidationError):
+                    fact_check.Claim.model_validate(claim(value=invalid))
 
     def test_supported_claim_uses_same_original_location(self):
         self.batches[0][0].text = "BLG以3:1击败GEN"

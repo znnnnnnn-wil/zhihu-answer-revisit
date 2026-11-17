@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import logging
+from math import isfinite
 import os
 import re
 from time import monotonic
@@ -50,6 +51,17 @@ class Claim(BaseModel):
     publiclyVerifiable: StrictBool
     directlySupportedByOriginal: StrictBool | None = None
     occurrences: list[Occurrence] = Field(min_length=1, max_length=40)
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def normalize_scalar_value(cls, value):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if type(value) in (int, float):
+            if isinstance(value, float) and not isfinite(value):
+                raise ValueError("事实数值必须是有限数值。")
+            return str(value)
+        return value
 
 
 class ExtractedClaims(BaseModel):
@@ -108,6 +120,8 @@ VERIFY_PROMPT = """独立复核这条公开事实及已取得的来源正文，�
 只依据提供的 evidence 判断，不用记忆补全结论。逐一核对对象、时间、赛事阶段、属性、数值、
 版本、套餐、平台和使用条件。保留原文明确的历史时间，不用新规则否定旧环境下的正确说法。
 先核实全部 occurrences 的上下文是否表达同一个 statement，以及是否为可公开核实的事实。
+articleTitle 可用于理解同一事件的“本届”“今年”等指代，正文的明确日期优先。具体说法仍须来自对应原句。
+旧方法的行为若由旧版文档直接证明，可支持其在该版本下的行为，解释中区分这一点和当前是否可用。
 directlySupportedByOriginal 只判断原文是否直接陈述或用代码演示了 statement，不判断 statement 客观真假。
 引用只是一行接收返回值的赋值代码，不能据此推导默认原地修改、返回全新对象或弃用版本；
 statement 加入原文未表达的这些属性，或反转原文否定时，设置 directlySupportedByOriginal=false。
@@ -123,7 +137,7 @@ supported 表示来源直接支持原说法；contradicted 必须有直接冲突
 不能只引标题，quote须出现在该条正文或passages中。explanation用简体中文，
 最多两句话，直接说明核实结果或缺少的资料，不输出内部字段名和复核过程。
 evidenceId 原样复制来源 id。若文字和比分在多行，原样引用连续各行，
-只允许把换行转为空格，不更改比分符号、词序、不跳过中间文字。
+只允许把换行转为空格，不更改符号、词序，不加省略号或跳过中间文字。
 knownFindings是旧流程的候选提醒，不把它们当作事实证据。仅当本次反驳的具体对象、属性、
 变化和适用范围与其中一条完全一致时，将该条原样id放进duplicateOf列表，逐条核对最多24项；
 只在同一段落、提到相同关键词或引用同一页面的不同问题不得归并。不重复或无法确认返回空列表。
@@ -332,7 +346,7 @@ def _merge_verified_score_duplicate(claim: Claim, score: WorldsScore, verified: 
 
 
 def _review_claim(claim: Claim, worlds: WorldsScore | None, sources: list[EvidenceRecord], *,
-                  settings: tuple[str, str, str], segments: dict[str, str], known_findings: list[Finding],
+                  settings: tuple[str, str, str], segments: dict[str, str], title: str, known_findings: list[Finding],
                   deadline: float, active: Callable[[], bool]) -> tuple[list[FactCheck], bool]:
     result = _result(claim, "暂未取得足够的来源资料，无法核实这条说法。")
     if not active():
@@ -345,7 +359,7 @@ def _review_claim(claim: Claim, worlds: WorldsScore | None, sources: list[Eviden
     if remaining < 1:
         return [result], True
     verdict = llm.model_response(Verdict, settings, VERIFY_PROMPT, {
-        "statement": claim.statement, "scope": claim.scope,
+        "statement": claim.statement, "scope": claim.scope, "articleTitle": title,
         "checkedAt": datetime.now(timezone.utc).isoformat(),
         "occurrences": [{**part.model_dump(), "context": segments[part.segmentId]} for part in claim.occurrences],
         "evidence": [source.model_dump(mode="json", exclude={"links"}) for source in sources],
@@ -513,7 +527,15 @@ def check_facts(batches: list[list[Segment]], *, title: str,
                 start_lookup(key, claim, lookup_deadline)
 
         outcomes: dict[tuple[str, ...], list[FactCheck]] = {}
+        related_sources: dict[tuple[str, str], dict[str, EvidenceRecord]] = {}
         grounded = 0
+
+        def start_review(key: tuple[str, ...], sources: list[EvidenceRecord]):
+            review_tasks[key] = _review_workers.submit(
+                _review_claim, claims[key], model_scores[key], sources, settings=settings, segments=segments, title=title,
+                known_findings=known_findings, deadline=deadline, active=active,
+            )
+
         while source_tasks and active():
             cutoff = min(expiration for _, expiration in source_tasks.values())
             done, _ = wait(source_tasks, timeout=max(0, min(0.25, cutoff - monotonic())), return_when=FIRST_COMPLETED)
@@ -552,10 +574,14 @@ def check_facts(batches: list[list[Segment]], *, title: str,
                     outcomes[key] = [_result(claim, explanation)]
                     continue
                 grounded += 1
-                review_tasks[key] = _review_workers.submit(
-                    _review_claim, claim, model_scores[key], sources, settings=settings, segments=segments,
-                    known_findings=known_findings, deadline=deadline, active=active,
-                )
+                related_sources.setdefault((key[0], key[3]), {}).update((source.id, source) for source in sources)
+                start_review(key, sources)
+
+        # Related assertions can consult the same material, with a separate verdict and quote for each.
+        for key in outcomes:
+            related = related_sources.get((key[0], key[3]))
+            if related and active() and monotonic() < deadline:
+                start_review(key, list(related.values())[:3])
 
         while review_tasks and active():
             pending = {task: key for key, task in review_tasks.items()}
