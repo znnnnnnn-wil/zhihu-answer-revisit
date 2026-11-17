@@ -3,7 +3,7 @@
 import json
 import os
 from typing import TypeVar
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from fastapi import HTTPException
@@ -45,6 +45,11 @@ def model_settings() -> tuple[str, str, str]:
 ModelResponse = TypeVar("ModelResponse", bound=BaseModel)
 
 
+class ModelTimeout(HTTPException):
+    def __init__(self):
+        super().__init__(status_code=502, detail="分析服务暂时不可用或返回了无效结果。")
+
+
 def model_response(
     schema: type[ModelResponse], settings: tuple[str, str, str], prompt: str, payload: dict, timeout: int = 25,
 ) -> ModelResponse:
@@ -56,5 +61,8 @@ def model_response(
         if error.code == 429:
             raise HTTPException(status_code=503, detail="模型服务额度或请求频率受限，请稍后重试。") from None
         raise HTTPException(status_code=502, detail="模型服务请求未完成，请稍后重试。") from None
-    except (OSError, KeyError, IndexError, TypeError, AttributeError, ValueError):
+    except (OSError, KeyError, IndexError, TypeError, AttributeError, ValueError) as error:
+        cause = error.reason if isinstance(error, URLError) else error
+        if isinstance(cause, TimeoutError):
+            raise ModelTimeout() from None
         raise HTTPException(status_code=502, detail="分析服务暂时不可用或返回了无效结果。") from None

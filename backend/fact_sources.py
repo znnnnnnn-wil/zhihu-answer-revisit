@@ -114,7 +114,7 @@ def collect_fact_sources(query: str, hint: str, *, secret: str, deadline: float,
             and active() and monotonic() < deadline):
         seen.add(str(WORLDS_RESULTS.url))
         results = fetch_reference(WORLDS_RESULTS, hint, allowed_hosts=set(hosts), deadline=deadline,
-                                  max_bytes=4_000_000, context_blocks=5)
+                                  max_bytes=4_000_000, context_blocks=5, allow_gzip=True, network_timeout=16)
         if results is not None and results.origin == "fetched":
             records = [results, *records[:2]]
     if not active() or not records or monotonic() + 10 >= deadline:

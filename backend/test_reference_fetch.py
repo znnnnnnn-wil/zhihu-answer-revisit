@@ -1,5 +1,7 @@
 from email.message import Message
+from gzip import compress
 from http.client import BadStatusLine
+from io import BytesIO
 import unittest
 from unittest.mock import patch
 
@@ -171,6 +173,18 @@ class ReferenceFetchTests(unittest.TestCase):
     def test_download_size_is_bounded_and_does_not_use_caller_excerpt(self):
         self.connection.return_value.getresponse.return_value = Response("x" * (fetch.MAX_BYTES + 2))
         self.assertIsNone(self.read())
+
+    def test_gzip_opt_in_keeps_decoded_size_and_invalid_streams_bounded(self):
+        for text, expected in ((b"Verified source", "Verified source"), (b"x" * 400, None), (b"broken", None)):
+            with self.subTest(text=text):
+                response = Response(**{"Content-Encoding": "gzip"})
+                body = compress(text) if text != b"broken" else b"invalid"
+                response.read1 = BytesIO(body).read1
+                self.connection.return_value.getresponse.return_value = response
+                record = fetch.fetch_reference(Evidence(url=URL, excerpt="Untrusted summary"),
+                                                max_bytes=100, allow_gzip=True)
+                self.assertEqual(record.excerpt if record else None, expected)
+        self.assertEqual(self.connection.return_value.request.call_args.kwargs["headers"]["Accept-Encoding"], "gzip")
 
     def test_rejects_untrusted_or_invalid_initial_urls_without_network(self):
         for url in ("http://docs.python.org/a", "https://evil.test/a", "https://user@docs.python.org/a",
