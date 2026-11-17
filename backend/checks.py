@@ -57,6 +57,7 @@ class CheckState(BaseModel):
     message: str
     findings: list[Finding] = Field(default_factory=list)
     groups: list[IssueGroup] = Field(default_factory=list)
+    unverifiedVersionFindings: list[Finding] = Field(default_factory=list)
     reviewMessage: str | None = None
     insufficientEvidence: bool = False
     factChecks: list[FactCheck] | None = None

@@ -4,20 +4,20 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import checks, workflow
 from backend import analysis, llm, research, review
 from backend.analysis import AnalysisRequest, AnalysisResponse, Finding, Segment
 from backend.grounding import EvidenceRecord
-from backend.evidence import Evidence
+from backend.evidence import Evidence, PANDAS_APPEND_URL
 from backend.main import create_app
 from backend.review import ReviewDecision
 
 
 URL = "https://docs.python.org/patch/1.8"
 RECORD = EvidenceRecord(id="E1", url=URL, excerpt="PC 1.8: cooldown changed from 10 to 6 seconds.", origin="fetched")
+SUPPLEMENT = RECORD.model_copy(update={"id": "E2", "excerpt": "PC 1.8: this cooldown change applies to sprint."})
 
 
 def finding(segment="0", **changes):
@@ -25,8 +25,18 @@ def finding(segment="0", **changes):
                    suggestion="等待6秒", evidenceUrl=URL, **changes)
 
 
+def confirmed(*findings, actual="10", expected="6"):
+    return [{"findingId": item.id, "verdict": "confirmed", "fragmentIds": [1],
+             "actual": actual, "expected": expected} for item in findings]
+
+
+def segments_for(findings):
+    return [Segment(id=item.segmentId, text=item.quote) for item in findings]
+
+
 def decision(findings):
-    return ReviewDecision.model_validate({"groups": [{"subject": "冲刺", "aspect": "冷却时间", "change": "10变6",
+    return ReviewDecision.model_validate({"verdicts": confirmed(*findings),
+        "groups": [{"subject": "冲刺", "aspect": "冷却时间", "change": "10变6",
         "scope": "PC 1.8+", "summary": "PC 1.8 缩短冲刺冷却", "affectedVersions": "PC 1.8+",
         "suggestion": "PC 1.8 起，等待 6 秒后再使用冲刺。",
         "findingIds": [item.id for item in findings], "citations": [{"evidenceId": "E1", "quote": RECORD.excerpt}]}]})
@@ -61,49 +71,120 @@ class WorkflowTests(unittest.TestCase):
         flow.records[RECORD.id] = RECORD
         return flow
 
-    def test_review_failure_preserves_original_results_with_visible_fallback(self):
+    def test_review_failure_keeps_candidates_pending(self):
         findings = [finding(), finding("24")]
-        self.review.side_effect = HTTPException(502, "unavailable")
-        groups, note = self.flow().finish(findings, [])
-        self.assertEqual(groups, [])
-        self.assertIn("保留逐处提醒", note)
-        self.assertEqual(len(findings), 2)
+        self.review.side_effect = llm.ModelTimeout()
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual((result.findings, result.groups), ([], []))
+        self.assertEqual(result.pending, findings)
+        self.assertTrue(result.message)
 
     def test_review_can_request_one_supplement_then_reevaluate(self):
-        findings = [finding(), finding("24")]
-        followup = {"findingIds": [findings[0].id], "query": "PC 1.8 cooldown",
+        accepted, unresolved = finding(), finding("24")
+        findings = [accepted, unresolved]
+        followup = {"findingIds": [unresolved.id], "query": "PC 1.8 cooldown",
                     "hosts": ["docs.python.org"], "reason": "补充适用平台"}
-        self.review.side_effect = [ReviewDecision.model_validate({"followups": [followup]}), decision(findings)]
-        groups, note = self.flow().finish(findings, [Segment(id="0", text="cooldown 10")])
-        self.assertEqual(len(groups), 1)
-        self.assertIsNone(note)
+        self.review.side_effect = [
+            ReviewDecision.model_validate({"verdicts": confirmed(accepted), "followups": [followup]}),
+            ReviewDecision.model_validate({"verdicts": confirmed(unresolved)}),
+        ]
+        self.research.collect.return_value = [SUPPLEMENT]
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual(result.findings, findings)
+        self.assertEqual(result.pending, [])
+        self.assertIsNone(result.message)
         self.assertEqual(self.review.call_count, 2)
+        self.assertIn(unresolved, self.review.call_args.args[0])
         self.research.collect.assert_called_once()
 
-    def test_exhausted_research_reports_partial_review_only_if_findings_remain(self):
+    def test_supplement_timeout_retains_previously_confirmed_findings_and_group(self):
+        accepted = [finding(), finding("24")]
+        unresolved = finding("25")
+        findings = [*accepted, unresolved]
+        first = decision(accepted).model_dump()
+        first["followups"] = [{"findingIds": [unresolved.id], "query": "PC 1.8 cooldown",
+                              "hosts": ["docs.python.org"], "reason": "补充适用平台"}]
+        self.review.side_effect = [ReviewDecision.model_validate(first), llm.ModelTimeout()]
+        self.research.collect.return_value = [SUPPLEMENT]
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual(result.findings, accepted)
+        self.assertEqual(result.pending, [unresolved])
+        self.assertEqual(result.groups[0].findingIds, [item.id for item in accepted])
+        self.assertTrue(result.message)
+
+    def test_supplement_withdraws_explicitly_dismissed_finding_and_its_previous_group(self):
+        accepted = [finding(), finding("24")]
+        unresolved = finding("25")
+        findings = [*accepted, unresolved]
+        first = decision(accepted).model_dump()
+        first["followups"] = [{"findingIds": [unresolved.id], "query": "PC 1.8 cooldown",
+                               "hosts": ["docs.python.org"], "reason": "补充适用平台"}]
+        second = {"verdicts": [
+            {"findingId": accepted[0].id, "verdict": "dismissed", "fragmentIds": []},
+            *confirmed(unresolved),
+        ]}
+        self.review.side_effect = [ReviewDecision.model_validate(first), ReviewDecision.model_validate(second)]
+        self.research.collect.return_value = [SUPPLEMENT]
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual(result.findings, [accepted[1], unresolved])
+        self.assertEqual(result.groups, [])
+        self.assertEqual(result.pending, [])
+        self.assertIsNone(result.message)
+
+    def test_supplement_keeps_previous_group_when_its_member_verdicts_are_omitted(self):
+        accepted = [finding(), finding("24")]
+        unresolved = finding("25")
+        findings = [*accepted, unresolved]
+        first = decision(accepted).model_dump()
+        first["followups"] = [{"findingIds": [unresolved.id], "query": "PC 1.8 cooldown",
+                               "hosts": ["docs.python.org"], "reason": "补充适用平台"}]
+        self.review.side_effect = [
+            ReviewDecision.model_validate(first),
+            ReviewDecision.model_validate({"verdicts": confirmed(unresolved)}),
+        ]
+        self.research.collect.return_value = [SUPPLEMENT]
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual(result.findings, findings)
+        self.assertEqual(result.groups[0].findingIds, [item.id for item in accepted])
+        self.assertEqual(result.pending, [])
+        self.assertIsNone(result.message)
+
+    def test_no_second_review_when_supplement_does_not_add_source_text(self):
+        candidate = finding()
+        self.review.return_value = ReviewDecision.model_validate({"followups": [{"findingIds": [candidate.id],
+            "query": "PC 1.8 cooldown", "hosts": ["docs.python.org"], "reason": "补充适用平台"}]})
+        result = self.flow().finish([candidate], segments_for([candidate]))
+        self.assertEqual(result.pending, [candidate])
+        self.research.collect.assert_called_once()
+        self.review.assert_called_once()
+
+    def test_exhausted_research_reports_partial_review_only_if_candidates_remain(self):
         self.research.exhausted = True
         findings = [finding(), finding("24")]
         self.review.return_value = decision(findings)
-        groups, note = self.flow().finish(findings, [])
-        self.assertEqual(len(groups), 1)
-        self.assertIsNone(note)
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual(len(result.groups), 1)
+        self.assertIsNone(result.message)
 
-        groups, note = self.flow().finish([*findings, finding("25")], [])
-        self.assertEqual(len(groups), 1)
-        self.assertIn("部分提醒未能完成归并复核", note)
+        unresolved = finding("25")
+        candidates = [*findings, unresolved]
+        result = self.flow().finish(candidates, segments_for(candidates))
+        self.assertEqual(len(result.groups), 1)
+        self.assertEqual(result.pending, [unresolved])
+        self.assertTrue(result.message)
 
     def test_invalid_followup_or_repeated_request_cannot_start_unbounded_work(self):
         findings = [finding(), finding("24")]
         followup = {"findingIds": ["invented"], "query": "PC 1.8 cooldown",
                     "hosts": ["docs.python.org"], "reason": "scope"}
         self.review.return_value = ReviewDecision.model_validate({"followups": [followup]})
-        groups, note = self.flow().finish(findings, [])
-        self.assertEqual(groups, [])
-        self.assertTrue(note)
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual(result.groups, [])
+        self.assertTrue(result.message)
         self.research.collect.assert_not_called()
         followup["findingIds"] = [findings[0].id]
         self.review.return_value = ReviewDecision.model_validate({"followups": [followup]})
-        self.flow().finish(findings, [])
+        self.flow().finish(findings, segments_for(findings))
         self.research.collect.assert_called_once()
 
     def test_cancelled_review_does_not_publish_groups(self):
@@ -112,13 +193,17 @@ class WorkflowTests(unittest.TestCase):
         flow.records[RECORD.id] = RECORD
         findings = [finding(), finding("24")]
         self.review.side_effect = lambda *args, **kwargs: (active.__setitem__(0, False), decision(findings))[1]
-        self.assertEqual(flow.finish(findings, []), ([], None))
+        result = flow.finish(findings, segments_for(findings))
+        self.assertEqual((result.findings, result.groups), ([], []))
         self.research.collect.assert_not_called()
 
     def test_context_overflow_is_explained_without_silently_truncating(self):
-        groups, note = self.flow().finish([finding(), finding("24")], [Segment(id=str(i), text="x" * 6000) for i in range(14)])
-        self.assertEqual(groups, [])
-        self.assertIn("超出归并复核范围", note)
+        findings = [finding(), finding("24")]
+        segments = [*segments_for(findings), *[Segment(id=f"extra-{i}", text="x" * 6000) for i in range(14)]]
+        result = self.flow().finish(findings, segments)
+        self.assertEqual((result.findings, result.groups), ([], []))
+        self.assertEqual(result.pending, findings)
+        self.assertTrue(result.message)
         self.review.assert_not_called()
 
     def test_followup_keeps_target_locations_before_large_neighbors(self):
@@ -132,11 +217,16 @@ class WorkflowTests(unittest.TestCase):
         findings = [finding(), finding("24")]
         self.review.return_value = ReviewDecision.model_validate({"followups": [{"findingIds": [findings[0].id],
             "query": "PC version", "hosts": ["docs.python.org"], "reason": "缺少范围"}]})
-        self.research.collect.return_value = [RECORD.model_copy(update={"id": f"E{i}", "excerpt": "x" * 3000}) for i in range(20)]
-        groups, note = self.flow().finish(findings, [Segment(id=str(i), text="x" * 6000) for i in range(4)])
-        self.assertEqual(groups, [])
-        self.assertIn("超出归并复核范围", note)
-        self.review.assert_called_once()
+        line = "This update documents sprint cooldown for PC." * 40
+        excerpt = line + "\n" + line.replace("PC", "console") + "\n" + line.replace("PC", "mobile")
+        self.research.collect.return_value = [
+            RECORD.model_copy(update={"id": f"supplement-{i}", "excerpt": excerpt}) for i in range(8)
+        ]
+        result = self.flow().finish(findings, segments_for(findings))
+        self.assertEqual((result.findings, result.groups), ([], []))
+        self.assertEqual(result.pending, findings)
+        self.assertTrue(result.message)
+        self.assertEqual(self.review.call_count, 1)
 
     def test_full_check_groups_across_batches_and_retains_all_locations(self):
         self.analyze.side_effect = lambda request, **kwargs: AnalysisResponse(
@@ -160,39 +250,67 @@ class WorkflowTests(unittest.TestCase):
 
 
 class WorkflowRoundTripTests(unittest.TestCase):
-    def test_real_orchestration_from_search_to_serialized_group(self):
-        findings = [finding(), finding("1")]
+    def test_pandas_article_groups_confirmed_examples_across_batches(self):
+        title = "为什么 Python 列表中的 append 返回 None?"
+        quote_rows = {
+            "0": "df = df.append(new_row, ignore_index=True)",
+            "24": "df = df.append(new_rows, ignore_index=True)",
+        }
+        segments = [{"id": str(i), "text": quote_rows.get(str(i), "示例之间的说明。")} for i in range(25)]
+        segments[0]["text"] = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})\n" + quote_rows["0"]
+        segments[1]["text"] = "numbers.append(4)"
+        findings = [Finding(segmentId=key, quote=quote, summary="DataFrame.append 已移除",
+                            affectedVersions="pandas 2.0+", suggestion="使用 pd.concat",
+                            evidenceUrl=PANDAS_APPEND_URL) for key, quote in quote_rows.items()]
+        official = "Removed deprecated Series.append(), DataFrame.append(), use concat() instead."
+        record = EvidenceRecord(id="pandas", url=PANDAS_APPEND_URL, excerpt=official,
+                                passages=[official], origin="fetched")
         calls = []
 
         def complete(_base, _key, _model, _prompt, data, **kwargs):
             calls.append(data)
-            self.assertEqual(data["title"], "某游戏PC版1.8攻略")
+            self.assertEqual(data["title"], title)
             if "trustedHosts" in data:
-                return {"queries": [{"query": "PC 1.8 sprint cooldown", "hosts": ["docs.python.org"]}], "done": True}
+                return {"queries": [{"query": "pandas DataFrame.append removed 2.0",
+                                     "hosts": ["pandas.pydata.org"]}], "done": True}
             if "findings" in data:
-                return decision(findings).model_dump(mode="json")
+                self.assertEqual(data["evidence"][0]["fragments"][0]["text"], official)
+                verdicts = confirmed(*findings, actual="DataFrame.append() is available",
+                                     expected="Removed deprecated Series.append(), DataFrame.append()")
+                return {"verdicts": verdicts, "groups": [{
+                    "subject": "DataFrame.append()", "aspect": "API availability", "change": "removed",
+                    "scope": "pandas 2.0+", "summary": "pandas 2.0 移除了 DataFrame.append()",
+                    "affectedVersions": "pandas 2.0+", "suggestion": "使用 pd.concat。",
+                    "findingIds": [item.id for item in findings],
+                    "confirmationIdentity": {"evidenceId": record.id, "quote": "DataFrame.append()"},
+                }]}
             self.assertEqual(data["evidence"][0]["origin"], "fetched")
-            return {"findings": [item.model_dump(mode="json") for item in findings]}
+            ids = {part["id"] for part in data["segments"]}
+            return {"findings": [item.model_dump(mode="json") for item in findings if item.segmentId in ids]}
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(llm.os.environ, {
             "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture",
             "ZHIHU_LLM_MODEL": "fixture", "ZHIHU_ACCESS_SECRET": "fixture-search"}, clear=True), \
              patch.object(llm, "complete_json", side_effect=complete), \
-             patch.object(research, "search_evidence", return_value=([Evidence(url=URL, excerpt="search snippet")], False)) as search, \
-             patch.object(research, "fetch_reference", return_value=RECORD) as fetch:
+             patch.object(research, "search_evidence", return_value=([Evidence(url=PANDAS_APPEND_URL, excerpt="search snippet")], False)) as search, \
+             patch.object(research, "fetch_reference", return_value=record) as fetch:
             app = create_app(Path(directory) / "checks.sqlite")
             with TestClient(app) as client:
                 with patch.object(app.state.check_manager._executor, "submit", side_effect=lambda fn, *args: fn(*args)):
-                    response = client.post("/api/checks", json={"sourceUrl": "https://zhuanlan.zhihu.com/p/123",
-                        "title": "某游戏PC版1.8攻略", "automatic": False,
-                        "segments": [{"id": item.segmentId, "text": item.quote} for item in findings]})
+                    response = client.post("/api/checks", json={"sourceUrl": "https://www.zhihu.com/en/answer/3091553232",
+                        "title": title, "automatic": False, "segments": segments})
                 self.assertEqual(response.status_code, 200, response.text)
                 state = response.json()
         self.assertEqual(state["phase"], "completed")
+        self.assertEqual(state["checked"], 25)
+        self.assertEqual(len(state["groups"]), 1)
         self.assertEqual(state["groups"][0]["findingIds"], [item.id for item in findings])
-        self.assertEqual(state["groups"][0]["suggestion"], "PC 1.8 起，等待 6 秒后再使用冲刺。")
-        self.assertEqual(len(state["findings"]), 2)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(state["groups"][0]["suggestion"], "使用 pd.concat。")
+        self.assertEqual(state["groups"][0]["citations"][0]["quote"], official)
+        self.assertTrue(state["groups"][0]["confirmationKey"])
+        self.assertEqual([item["segmentId"] for item in state["findings"]], ["0", "24"])
+        self.assertEqual(state["unverifiedVersionFindings"], [])
+        self.assertEqual(len([call for call in calls if "findings" in call]), 1)
         search.assert_called_once()
         fetch.assert_called_once()
 

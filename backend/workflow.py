@@ -1,21 +1,40 @@
 """程序调度分析、查证和复核；单个文章任务共享查证预算。"""
 
+from dataclasses import dataclass, field
 import json
+import logging
 import os
 
 from fastapi import HTTPException
 
-from .analysis import AnalysisRequest, AnalysisResponse, analyze_segments
+from .analysis import AnalysisRequest, AnalysisResponse, Finding, analyze_segments
 from .evidence import known_evidence, trusted_hosts
-from .grounding import make_record
+from .grounding import IssueGroup, make_record
+from .llm import ModelTimeout
 from .research import ResearchAgent
-from .review import review_findings, validate_groups
+from .review import review_findings, review_payload, validate_findings, validate_groups
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class VersionReview:
+    findings: list[Finding] = field(default_factory=list)
+    groups: list[IssueGroup] = field(default_factory=list)
+    pending: list[Finding] = field(default_factory=list)
+    message: str | None = None
+
+    def __iter__(self):
+        yield self.groups
+        yield self.message
 
 
 class ArticleWorkflow:
-    def __init__(self, active, *, title=""):
+    def __init__(self, active, *, title="", target_environment=""):
         self.active = active
         self.title = title
+        self.target_environment = target_environment
         self.records = {}
         self.research = ResearchAgent(secret=os.environ.get("ZHIHU_ACCESS_SECRET", "").strip(), active=active)
 
@@ -29,51 +48,81 @@ class ArticleWorkflow:
             return AnalysisResponse()
         return analyze_segments(request, library_context=library_context, prepared_records=records)
 
-    def finish(self, findings, segments):
-        if len(findings) < 2 or not self.active():
-            return [], None
+    def finish(self, findings, segments) -> VersionReview:
+        if not findings or not self.active():
+            return VersionReview()
+
         records = list(self.records.values())
-        if not records:
-            return [], "来源正文不足，提醒暂时分别保留。"
-        if not review_fits(findings, records, segments, self.title):
-            return [], "本次内容超出归并复核范围，保留逐处提醒。"
+        if not any(record.origin == "fetched" for record in records):
+            return VersionReview(pending=findings, message="未取得可复核的来源正文。")
+        if not review_fits(findings, records, segments, self.title, self.target_environment):
+            return VersionReview(pending=findings, message="本次内容超出版本复核范围。")
+
+        result = VersionReview(pending=findings)
         try:
-            decision = review_findings(findings, records, segments, title=self.title)
+            decision = review_findings(findings, records, segments, title=self.title, target_environment=self.target_environment)
             if not self.active():
-                return [], None
-            known_ids = {item.id for item in findings}
+                return VersionReview()
+            confirmed, pending, support = validate_findings(decision, findings, records, segments)
+            groups = validate_groups(decision, confirmed, records, support_by_finding_id=support)
+            result = VersionReview(confirmed, groups, pending, "部分版本提醒缺少可核实的依据。" if pending else None)
+            pending_ids = {item.id for item in pending}
             followups = [item for item in decision.followups
-                         if set(item.findingIds) <= known_ids and set(item.hosts) & trusted_hosts()]
-            # 只有一次定向补查和再次复核，避免无界的 Agent 相互调用。
+                         if set(item.findingIds) <= pending_ids and set(item.hosts) & trusted_hosts()]
             if followups and not self.research.exhausted:
-                records = self.research.collect(segments_for_followup(segments, findings, followups), [], followups,
-                                                title=self.title)
-                self.records.update((item.id, item) for item in records)
-                if not self.active():
-                    return [], None
-                records = list(self.records.values())
-                if not review_fits(findings, records, segments, self.title):
-                    return [], "补查资料超出归并复核范围，保留逐处提醒。"
-                decision = review_findings(findings, records, segments, title=self.title)
-            if not self.active():
-                return [], None
-            groups = validate_groups(decision, findings, records)
-            note = None
-            remaining = len(findings) - sum(len(group.findingIds) for group in groups)
-            if decision.followups or (self.research.exhausted and remaining):
-                note = "部分提醒未能完成归并复核，已分别保留。"
-            elif not any(item.origin == "fetched" for item in records):
-                note = "未能取得来源正文，提醒暂时分别保留。"
-            return groups, note
-        except (HTTPException, OSError, ValueError, TypeError):
-            return [], "归并复核暂未完成，已保留逐处提醒。"
+                self._complete_followups(result, support, followups, findings, segments)
+        except (HTTPException, OSError, ValueError, TypeError) as error:
+            timed_out = isinstance(error, (ModelTimeout, TimeoutError))
+            logger.warning("Version review failed: %s, status=%s, timeout=%s, pending=%d",
+                           type(error).__name__, getattr(error, "status_code", None), timed_out, len(result.pending))
+            result.message = "版本复核超时。" if timed_out else "版本复核未完成。"
+        return result if self.active() else VersionReview()
+
+    def _complete_followups(self, result, support, followups, findings, segments):
+        affected = {item for followup in followups for item in followup.findingIds}
+        reread = self.research.collect(segments_for_followup(segments, result.pending, followups), [], followups,
+                                       title=self.title)
+        has_new_evidence = any(item.origin == "fetched" and item.id not in self.records for item in reread)
+        self.records.update((item.id, item) for item in reread)
+        if not has_new_evidence or not self.active():
+            return
+        records = list(self.records.values())
+        reviewed = [item for item in findings if item.id in support or item.id in affected]
+        if not review_fits(reviewed, records, segments, self.title, self.target_environment):
+            result.message = "补查资料超出版本复核范围。"
+            return
+        decision = review_findings(reviewed, records, segments, title=self.title, target_environment=self.target_environment)
+        if not self.active():
+            return
+        _, pending, more_support = validate_findings(decision, reviewed, records, segments)
+        unresolved_ids = {item.id for item in pending}
+        dismissed = {item.id for item in reviewed} - unresolved_ids - more_support.keys()
+        combined_support = {item: citations for item, citations in support.items() if item not in dismissed}
+        combined_support.update(more_support)
+        confirmed = [item for item in findings if item.id in combined_support]
+        groups = validate_groups(decision, confirmed, records, support_by_finding_id=combined_support)
+
+        # A successful supplement may extend a group. Keep earlier groups if the
+        # second response does not cover them in full.
+        for previous in result.groups:
+            members = set(previous.findingIds)
+            if not members <= combined_support.keys():
+                continue
+            if not any(members.issubset(group.findingIds) for group in groups):
+                groups = [group for group in groups if members.isdisjoint(group.findingIds)]
+                groups.append(previous)
+        still_pending = {item.id for item in pending}
+        result.findings = confirmed
+        result.groups = groups
+        result.pending = [item for item in result.pending if item.id not in affected or item.id in still_pending]
+        result.message = "部分版本提醒缺少可核实的依据。" if result.pending else None
 
 
-def review_fits(findings, records, segments, title=""):
-    payload = {"findings": [item.model_dump(mode="json") for item in findings], "title": title,
-               "segments": [item.model_dump() for item in segments],
-               "evidence": [item.model_dump(mode="json") for item in records]}
-    return len(findings) <= 80 and len(json.dumps(payload, ensure_ascii=False)) <= 80000
+def review_fits(findings, records, segments, title="", target_environment=""):
+    if len(findings) > 80:
+        return False
+    payload = review_payload(findings, records, segments, title, target_environment=target_environment)
+    return len(json.dumps(payload, ensure_ascii=False)) <= 80000
 
 
 def segments_for_followup(segments, findings, followups):
