@@ -58,6 +58,61 @@ class ReferenceFetchTests(unittest.TestCase):
         for removed in ("Links", "fake evidence", "hidden"):
             self.assertNotIn(removed, excerpt)
 
+    def test_downloaded_links_resolve_relative_paths_and_keep_navigation_labels(self):
+        html = """<title>Handbook</title><nav>
+          <a href="../schedule">Worlds <strong>schedule</strong></a>
+          <a href="https://pandas.pydata.org/results#final" title="Final results"></a>
+          <a href="#local">Local section</a>
+          <a href="https://docs.python.org/3/whatsnew/3.10.html#same">Same page</a>
+          <a href="https://evil.test/result">Unapproved publisher</a>
+          <a href="http://docs.python.org/schedule">HTTP</a>
+          <a href="https://user@docs.python.org/schedule">Credentials</a>
+          <a href="https://docs.python.org:8443/schedule">Other port</a>
+          <a href="javascript:alert(1)">Script URL</a>
+          </nav><p>Verified handbook.</p>"""
+        self.connection.return_value.getresponse.return_value = Response(html, mime="text/html")
+        links = self.read().links
+        self.assertEqual([(str(item.url), item.excerpt) for item in links], [
+            ("https://docs.python.org/3/schedule", "Worlds schedule"),
+            ("https://pandas.pydata.org/results#final", "Final results"),
+        ])
+        self.assertEqual(self.connection.call_count, 1)
+
+    def test_downloaded_links_skip_active_content_deduplicate_and_cap_labels(self):
+        html = """<p>Verified source.</p>
+          <script>const fake = '<a href="/script">fake</a>';</script>
+          <style><a href="/style">fake</a></style>
+          <template><a href="/template">fake</a></template>
+          <svg><a href="/svg">fake</a></svg>
+          <a href="/result">""" + "label " * 100 + """</a>
+          <a href="/result">Duplicate</a>""" + "".join(
+              f'<a href="/result-{index}">Result {index}</a>' for index in range(45))
+        self.connection.return_value.getresponse.return_value = Response(html, mime="text/html")
+        links = self.read().links
+        self.assertEqual(len(links), 40)
+        self.assertEqual(str(links[0].url), "https://docs.python.org/result")
+        self.assertEqual(len(links[0].excerpt), 200)
+        self.assertEqual(str(links[-1].url), "https://docs.python.org/result-38")
+
+    def test_links_use_final_redirect_url_and_this_calls_allowed_hosts(self):
+        html = '<p>Verified source.</p><a href="../schedule">Schedule</a><a href="/other">Other</a>'
+        self.connection.return_value.getresponse.side_effect = [
+            Response(status=302, Location="https://official.game.test/news/handbook"),
+            Response(html, mime="text/html"),
+        ]
+        result = fetch.fetch_reference(
+            Evidence(url="https://official.game.test/old", excerpt="Caller-only link"),
+            allowed_hosts={"official.game.test"})
+        self.assertEqual(str(result.url), "https://official.game.test/news/handbook")
+        self.assertEqual([str(item.url) for item in result.links], [
+            "https://official.game.test/schedule", "https://official.game.test/other"])
+        self.assertEqual(self.connection.call_count, 2)
+
+    def test_plain_text_does_not_invent_links(self):
+        self.connection.return_value.getresponse.return_value = Response(
+            '<a href="https://docs.python.org/fake">Plain text example</a>')
+        self.assertEqual(self.read().links, [])
+
     def test_hint_locates_later_paragraph_instead_of_truncating_before_it(self):
         text = "<title>Release</title><p>" + "Intro " * 700 + "</p><p>Cooldown 10 to 6</p><p>Next</p>"
         self.connection.return_value.getresponse.return_value = Response(text, mime="text/html")

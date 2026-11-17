@@ -3,7 +3,7 @@
 import os
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StrictBool, computed_field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StrictBool, ValidationError, computed_field, field_validator, model_validator
 
 from . import llm
 from .evidence import Evidence, OFFICIAL_HOSTS, SearchPlan, known_evidence, search_evidence
@@ -60,6 +60,10 @@ class AnalysisResponse(BaseModel):
     message: str | None = None
     evidenceRecords: list[EvidenceRecord] = Field(default_factory=list, exclude=True)
     insufficientEvidence: bool = Field(default=False, exclude=True)
+
+
+class ModelFindings(BaseModel):
+    findings: list[object] = Field(max_length=24)
 
 
 class DiagnosisRequest(ZhihuSource):
@@ -164,12 +168,18 @@ def analyze_segments(request: AnalysisRequest, *, library_context: str = "",
     payload["evidence"] = [item.model_dump(mode="json") for item in records.values()]
     if library_context:
         payload["articleContext"] = library_context
-    findings = llm.model_response(AnalysisResponse, settings, SYSTEM_PROMPT, payload).findings
+    candidates = llm.model_response(ModelFindings, settings, SYSTEM_PROMPT, payload).findings
 
     segments_by_id = {segment.id: segment.text for segment in request.segments}
     valid_findings = []
     seen = set()
-    for finding in findings:
+    invalid_count = 0
+    for candidate in candidates:
+        try:
+            finding = Finding.model_validate(candidate)
+        except ValidationError:
+            invalid_count += 1
+            continue
         key = finding.id
         if key in seen or not finding.quote.strip():
             continue
@@ -180,7 +190,9 @@ def analyze_segments(request: AnalysisRequest, *, library_context: str = "",
         seen.add(key)
         valid_findings.append(finding)
 
+    if invalid_count:
+        coverage += " 部分提醒缺少有效字段，已跳过。"
     if not valid_findings:
         return AnalysisResponse(message=coverage + " 当前片段和来源未形成可核查的勘误建议。",
-                                evidenceRecords=list(records.values()), insufficientEvidence=bool(findings))
+                                evidenceRecords=list(records.values()), insufficientEvidence=bool(candidates))
     return AnalysisResponse(findings=valid_findings, message=coverage, evidenceRecords=list(records.values()))

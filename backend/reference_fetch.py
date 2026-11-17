@@ -56,8 +56,9 @@ class _Text(HTMLParser):
     blocks_at = {"p", "div", "li", "pre", "br", "tr", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6"}
     ignored = {"script", "style", "noscript", "svg", "nav", "footer", "template"}
 
-    def __init__(self, fragment: str):
+    def __init__(self, fragment: str, *, include_footers: bool = False):
         super().__init__(convert_charrefs=True)
+        self.ignored_tags = self.ignored - {"footer"} if include_footers else self.ignored
         self.fragment, self.target = fragment, None
         self.blocks, self.current, self.title, self.headings = [], [], [], []
         self.hidden, self.in_title = [], False
@@ -69,7 +70,7 @@ class _Text(HTMLParser):
         self.current = []
 
     def handle_starttag(self, tag, attrs):
-        if self.hidden or tag in self.ignored:
+        if self.hidden or tag in self.ignored_tags:
             if tag not in {"br", "img", "meta", "link", "input", "hr", "source", "wbr"}:
                 self.hidden.append(tag)
             return
@@ -96,6 +97,72 @@ class _Text(HTMLParser):
     def handle_data(self, data):
         if not self.hidden:
             (self.title if self.in_title else self.current).append(data)
+
+
+class _Links(HTMLParser):
+    ignored = {"script", "style", "noscript", "svg", "template"}
+    void = {"br", "img", "meta", "link", "input", "hr", "source", "wbr"}
+
+    def __init__(self, url: str, hosts: set[str]):
+        super().__init__(convert_charrefs=True)
+        self.url, self.hosts = url, hosts
+        self.links: list[Evidence] = []
+        self.seen: set[str] = set()
+        self.hidden: list[str] = []
+        self.anchor: tuple[str, str] | None = None
+        self.text = ""
+
+    def _finish_anchor(self):
+        if self.anchor is None:
+            return
+        url, title = self.anchor
+        self.anchor = None
+        label = re.sub(r"\s+", " ", self.text).strip() or title or url
+        if url not in self.seen and len(self.links) < 40:
+            self.links.append(Evidence(url=url, excerpt=label[:200]))
+            self.seen.add(url)
+        self.text = ""
+
+    def handle_starttag(self, tag, attrs):
+        if self.hidden or tag in self.ignored:
+            if tag not in self.void:
+                self.hidden.append(tag)
+            return
+        if tag != "a":
+            return
+        self._finish_anchor()
+        attributes = dict(attrs)
+        href = attributes.get("href") or ""
+        if not href or len(href) > 3000 or len(self.links) >= 40:
+            return
+        try:
+            url = urljoin(self.url, href)
+            parts = urlsplit(url)
+            same_page = parts._replace(fragment="") == urlsplit(self.url)._replace(fragment="")
+            if (parts.scheme != "https" or parts.hostname not in self.hosts or same_page
+                    or parts.username is not None or parts.password is not None
+                    or parts.port not in (None, 443)):
+                return
+        except ValueError:
+            return
+        self.anchor = (url, (attributes.get("title") or "").strip()[:200])
+        self.text = ""
+
+    def handle_endtag(self, tag):
+        if self.hidden:
+            if tag in self.hidden:
+                self.hidden = self.hidden[:self.hidden.index(tag)]
+            return
+        if tag == "a":
+            self._finish_anchor()
+
+    def handle_data(self, data):
+        if not self.hidden and self.anchor is not None:
+            self.text = (self.text + data)[:400]
+
+    def close(self):
+        super().close()
+        self._finish_anchor()
 
 
 def _terms(text: str) -> set[str]:
@@ -126,7 +193,8 @@ def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hin
              context_blocks: int = 0) -> tuple[str, list[str]]:
     title, target, headings = "", None, []
     if html:
-        parser = _Text(fragment)
+        # Match cards and similar structured records can put context in a footer.
+        parser = _Text(fragment, include_footers=bool(context_blocks))
         parser.feed(text)
         parser.close()
         parser.flush()
@@ -242,7 +310,14 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
             excerpt, passages = _excerpt(text, mime != "text/plain", unquote(parts.fragment),
                                          item.excerpt, hint, min(max(context_blocks, 0), 5))
             excerpt = excerpt[:MAX_EXCERPT]
-            return make_record(Evidence(url=url, excerpt=excerpt), "fetched", passages=passages) if excerpt else None
+            links = []
+            if mime != "text/plain":
+                parser = _Links(url, trusted_hosts() if allowed_hosts is None else allowed_hosts)
+                parser.feed(text)
+                parser.close()
+                links = parser.links
+            return make_record(Evidence(url=url, excerpt=excerpt), "fetched",
+                               passages=passages, links=links) if excerpt else None
         return None
     except (OSError, ValueError, LookupError, HTTPException):
         return None
