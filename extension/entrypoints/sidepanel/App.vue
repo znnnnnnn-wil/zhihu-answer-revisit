@@ -25,7 +25,6 @@ const {
 const confirmationCards = computed(() => findingCards(session.findings.value, session.groups.value));
 const factSections = computed(() => [
   { verdict: 'contradicted', title: '与来源不符的说法', items: factChecks.value.filter(item => item.verdict === 'contradicted') },
-  { verdict: 'supported', title: '与来源一致的说法', items: factChecks.value.filter(item => item.verdict === 'supported') },
   { verdict: 'unverified', title: '暂无法核实的说法', items: factChecks.value.filter(item => item.verdict === 'unverified') },
 ].filter(section => section.items.length));
 const { confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation } = useConfirmations(session);

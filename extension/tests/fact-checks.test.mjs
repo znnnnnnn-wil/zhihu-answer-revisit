@@ -17,17 +17,17 @@ function setupState(h, initial) {
   return next => { state = next; };
 }
 
-test('事实核查按问题归为一张卡，并分别保留一致和无法核实的结果', async () => {
+test('事实核查只为与来源不符和暂无法核实的说法展示卡片', async () => {
   const h = harness();
   setupState(h, { id: 'task', phase: 'completed', findings: [], insufficientEvidence: true,
     factChecks: [fact, { ...fact, id: 'F2', verdict: 'supported' },
       { ...fact, id: 'F3', verdict: 'unverified', evidenceUrl: null, evidenceQuote: null }] });
   const panel = await view('entrypoints/sidepanel/App.vue', h);
-  assert.equal(panel.factSections.value.length, 3);
-  const problem = panel.factSections.value[0];
-  assert.equal(problem.verdict, 'contradicted');
+  assert.deepEqual(Array.from(panel.factSections.value, section => section.verdict), ['contradicted', 'unverified']);
+  const [problem, unverified] = panel.factSections.value;
   assert.equal(problem.items.length, 1);
   assert.equal(problem.items[0].occurrences.length, 2);
+  assert.equal(unverified.items[0].id, 'F3');
   assert.equal(panel.checkStatus.value, '发现 1 个事实问题。1 条说法与来源一致，1 条暂无法核实。');
 });
 
@@ -56,12 +56,12 @@ test('事实卡保留各条引文，同时兼容旧的单条引文', async () =>
   const quotes = ['决赛对阵：GEN 对 BLG', '系列赛结果：GEN 1 3 BLG'];
   setupState(h, { id: 'task', phase: 'completed', findings: [], factChecks: [
     { ...fact, evidenceQuote: quotes[0], evidenceQuotes: quotes },
-    { ...fact, id: 'F2', verdict: 'supported' },
+    { ...fact, id: 'F2' },
   ] });
   const panel = await view('entrypoints/sidepanel/App.vue', h);
-  const [problem, supported] = panel.factSections.value;
+  const [problem] = panel.factSections.value;
   assert.deepEqual(Array.from(panel.factEvidenceQuotes(problem.items[0])), quotes);
-  assert.deepEqual(Array.from(panel.factEvidenceQuotes(supported.items[0])), [fact.evidenceQuote]);
+  assert.deepEqual(Array.from(panel.factEvidenceQuotes(problem.items[1])), [fact.evidenceQuote]);
 });
 
 test('没有可核查事实和未完成核查显示不同结果', async () => {
