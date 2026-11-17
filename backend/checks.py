@@ -16,15 +16,20 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 from . import llm
 from .analysis import AnalysisRequest, Finding, Segment
 from .evidence import Evidence, article_library_context
+from .fact_check import FactCheck, check_facts
 from .source import ZhihuSource
 from .grounding import IssueGroup
 from .workflow import ArticleWorkflow
+
+
+TITLE_SEGMENT_ID = "revisit-title"
 
 
 class CheckRequest(ZhihuSource):
     title: str = Field(default="", max_length=500)
     segments: list[Segment] = Field(min_length=1, max_length=1000)
     automatic: bool = True
+    checkFacts: bool = False
     errorReport: str | None = Field(default=None, max_length=2000)
     targetEnvironment: str | None = Field(default=None, max_length=500)
     evidence: list[Evidence] = Field(default_factory=list, max_length=8)
@@ -36,6 +41,8 @@ class CheckRequest(ZhihuSource):
             raise ValueError("请传入有效的正文片段。")
         if len({segment.id for segment in self.segments}) != len(self.segments):
             raise ValueError("正文片段的 ID 必须唯一。")
+        if self.checkFacts and any(segment.id == TITLE_SEGMENT_ID for segment in self.segments):
+            raise ValueError("正文片段不能使用保留的标题 ID。")
         if sum(len(segment.text) for segment in self.segments) > 100000:
             raise ValueError("文章总长度不能超过 100000 字符。")
         return self
@@ -52,6 +59,8 @@ class CheckState(BaseModel):
     groups: list[IssueGroup] = Field(default_factory=list)
     reviewMessage: str | None = None
     insufficientEvidence: bool = False
+    factChecks: list[FactCheck] | None = None
+    factCoverageLimited: bool = False
     checked: int = 0
     total: int
 
@@ -171,8 +180,10 @@ class CheckManager:
                             break
             if len(self._jobs) >= self._capacity or len(self._pending) >= self._capacity:
                 raise HTTPException(429, "当前检查任务较多，请稍后重试。")
-            state = CheckState(id=uuid4().hex, phase="classifying" if request.automatic else "checking",
-                               message="正在判断文章是否为教程…" if request.automatic else "正在准备检查…", total=len(request.segments))
+            classify = request.automatic and not request.checkFacts
+            state = CheckState(id=uuid4().hex, phase="classifying" if classify else "checking",
+                               message="正在判断文章是否为教程…" if classify else "正在准备核查…",
+                               total=len(request.segments))
             self._jobs[state.id] = Job(state, request, key, monotonic())
             self._pending.add(state.id)
             try:
@@ -204,14 +215,14 @@ class CheckManager:
         try:
             if not self._update(identity):
                 return
-            if request.automatic:
+            if request.automatic and not request.checkFacts:
                 tutorial = _is_tutorial(request)
                 if not self._update(identity):
                     return
                 if not tutorial:
                     self._update(identity, phase="skipped", message="这篇文章未识别为操作教程，已跳过自动检查。仍可手动检查。")
                     return
-            context = request.model_dump(exclude={"automatic", "omittedCharacters", "segments"})
+            context = request.model_dump(exclude={"automatic", "checkFacts", "omittedCharacters", "segments"})
             batches = list(_batches(request.segments))
             library_context = article_library_context("\n".join(segment.text for segment in request.segments)) if len(batches) > 1 else ""
             if len(batches) > 1:
@@ -238,10 +249,26 @@ class CheckManager:
             if not self._update(identity, message="正在复核依据并整理重复提醒…"):
                 return
             groups, review_message = workflow.finish(findings, request.segments)
+            fact_checks, fact_coverage_limited = None, False
+            if request.checkFacts:
+                if not self._update(identity, message="正在核查原文中的公开事实…"):
+                    return
+                title_segment = [Segment(id=TITLE_SEGMENT_ID, text=request.title)] if request.title.strip() else []
+                fact_batches = list(_batches(title_segment + request.segments))
+                try:
+                    fact_checks, fact_coverage_limited = check_facts(
+                        fact_batches, title=request.title, active=lambda: self._update(identity),
+                        known_findings=findings)
+                except HTTPException:
+                    fact_checks, fact_coverage_limited = [], True
+                replaced = {item for fact in fact_checks for item in fact.replacesFindingIds}
+                findings = [finding for finding in findings if finding.id not in replaced]
+                groups = [group for group in groups if not replaced.intersection(group.findingIds)]
             omitted = f"另有 {request.omittedCharacters} 字符超出文章上限，尚未检查。" if request.omittedCharacters else ""
             message = f"已检查 {checked} 段，找到 {len(findings)} 处有依据的版本提示。{omitted} " + " ".join(notes)
             self._update(identity, phase="completed", message=message.strip(), groups=groups,
-                         reviewMessage=review_message, insufficientEvidence=insufficient_evidence)
+                         reviewMessage=review_message, insufficientEvidence=insufficient_evidence,
+                         findings=findings, factChecks=fact_checks, factCoverageLimited=fact_coverage_limited)
         except HTTPException as error:
             self._update(identity, phase="failed", message=str(error.detail))
         except Exception:
