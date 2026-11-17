@@ -39,10 +39,11 @@ class _Connection(HTTPSConnection):
             raise
 
 
-def _address(url: str) -> tuple[str, str]:
+def _address(url: str, allowed_hosts: set[str] | None = None) -> tuple[str, str]:
     parts = urlsplit(url)
     host = parts.hostname or ""
-    if (parts.scheme != "https" or host not in trusted_hosts() or parts.username is not None
+    hosts = trusted_hosts() if allowed_hosts is None else allowed_hosts
+    if (parts.scheme != "https" or host not in hosts or parts.username is not None
             or parts.password is not None or parts.port not in (None, 443)):
         raise ValueError("untrusted reference")
     addresses = {row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
@@ -121,7 +122,8 @@ def _heading_context(headings: list[tuple[int, int]], index: int) -> list[int]:
     return [position for position, _ in ancestors[-2:]]
 
 
-def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hint: str) -> tuple[str, list[str]]:
+def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hint: str,
+             context_blocks: int = 0) -> tuple[str, list[str]]:
     title, target, headings = "", None, []
     if html:
         parser = _Text(fragment)
@@ -135,11 +137,22 @@ def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hin
         blocks = [line.strip() for line in text.splitlines() if line.strip()]
     if not blocks:
         return "", []
+    if context_blocks:
+        visible = "\n".join(blocks)
+        if len(visible) <= 12000:
+            # 页面主体很短但脚本很大时，保留整份可见文本以免拆散表格记录。
+            passages = [visible[offset:offset + 1800] for offset in range(0, len(visible), 1500)]
+            excerpt = "\n".join([title, visible]) if title else visible
+            return excerpt[:MAX_EXCERPT], passages
 
     source_terms = _terms(source_hint)
     article_terms = _terms(article_hint)
     identifiers = sorted(set(re.findall(r"\b[a-z_]\w*(?:\.[a-z_]\w*)+\b",
                                        (source_hint + "\n" + article_hint).casefold())))
+    if context_blocks:
+        identifiers = sorted(set(identifiers) | {
+            value.casefold() for value in re.findall(r"\b[A-Z][A-Z0-9_-]{1,}\b",
+                                                     source_hint + "\n" + article_hint)})
     identifier_pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, identifiers)) + r")\b") if identifiers else None
     begin, end = target or 0, len(blocks)
     level = next((level for index, level in headings if index == target), None)
@@ -151,6 +164,9 @@ def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hin
         if index in heading_indices:
             continue
         block = blocks[index].casefold()
+        if context_blocks:
+            block = "\n".join(blocks[max(begin, index - context_blocks):
+                                     min(end, index + context_blocks + 1)]).casefold()
         specific = set(identifier_pattern.findall(block)) if identifier_pattern else set()
         source = {term for term in source_terms if term in block}
         article = {term for term in article_terms if term in block}
@@ -166,7 +182,13 @@ def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hin
         window = [blocks[heading][:HEADING_SIZE] for heading in _heading_context(headings, index)]
         if index > begin and index - 1 not in non_neighbors:
             window.append(blocks[index - 1][-NEIGHBOR_SIZE:])
-        passage = _passage_window(blocks[index], matched)
+        local_matches = {term for term in matched if term in blocks[index].casefold()}
+        passage = _passage_window(blocks[index], local_matches)
+        if context_blocks:
+            # 赛果、参数表等会把对象和值拆到相邻块，保持网页中的原始顺序。
+            before = [text[-NEIGHBOR_SIZE:] for text in blocks[max(begin, index - context_blocks):index]]
+            after = [text[:NEIGHBOR_SIZE] for text in blocks[index + 1:min(end, index + context_blocks + 1)]]
+            passage = "\n".join([*before, passage, *after])
         window.append(passage)
         passages.append(passage)
         if index + 1 < end and index + 1 not in non_neighbors:
@@ -175,16 +197,20 @@ def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hin
     return "\n\n".join(chunks), passages
 
 
-def fetch_reference(item: Evidence, hint: str = "") -> EvidenceRecord | None:
+def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] | None = None,
+                    deadline: float | None = None, max_bytes: int = MAX_BYTES,
+                    context_blocks: int = 0) -> EvidenceRecord | None:
     """Return downloaded text or None. TIMEOUT is a soft network budget:
 
     System DNS resolution cannot be interrupted; socket operations also have timeouts.
     """
-    url, deadline = str(item.url), monotonic() + TIMEOUT
+    url = str(item.url)
+    max_bytes = min(max_bytes, 4_000_000)
+    deadline = min(deadline, monotonic() + TIMEOUT) if deadline is not None else monotonic() + TIMEOUT
     connection = None
     try:
         for _ in range(4):
-            host, address = _address(url)
+            host, address = _address(url, allowed_hosts)
             remaining = deadline - monotonic()
             if remaining <= 0:
                 return None
@@ -208,12 +234,14 @@ def fetch_reference(item: Evidence, hint: str = "") -> EvidenceRecord | None:
             if (response.status != 200 or mime not in {"text/html", "application/xhtml+xml", "text/plain"}
                     or response.getheader("Content-Encoding", "identity").lower() != "identity"):
                 return None
-            raw = response.read(MAX_BYTES + 1)
-            if len(raw) > MAX_BYTES or monotonic() > deadline:
+            raw = response.read(max_bytes + 1)
+            if len(raw) > max_bytes or monotonic() > deadline:
                 return None
             charset = response.headers.get_content_charset() or "utf-8"
             text = raw.decode(charset, errors="replace")
-            excerpt, passages = _excerpt(text, mime != "text/plain", unquote(parts.fragment), item.excerpt, hint)
+            excerpt, passages = _excerpt(text, mime != "text/plain", unquote(parts.fragment),
+                                         item.excerpt, hint, min(max(context_blocks, 0), 5))
+            excerpt = excerpt[:MAX_EXCERPT]
             return make_record(Evidence(url=url, excerpt=excerpt), "fetched", passages=passages) if excerpt else None
         return None
     except (OSError, ValueError, LookupError, HTTPException):
