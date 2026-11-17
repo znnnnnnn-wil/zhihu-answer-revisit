@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime, timezone
+import logging
 import os
 import re
 from time import monotonic
@@ -13,8 +14,11 @@ from pydantic import BaseModel, Field, HttpUrl, StrictBool, ValidationError
 
 from . import llm
 from .analysis import Finding, Segment
-from .fact_sources import collect_fact_sources
-from .grounding import identity, quote_exists
+from .fact_sources import WORLDS_RESULTS, collect_fact_sources
+from .grounding import EvidenceRecord, identity, quote_exists
+from .reference_fetch import fetch_reference
+
+logger = logging.getLogger(__name__)
 
 
 class Occurrence(BaseModel):
@@ -89,7 +93,10 @@ sourceMatchesSubject=false并返回unverified，不能因为页面自称官方�
 supported 表示来源直接支持原说法；contradicted 必须有直接冲突及正确的事实，说明差异；
 仅没有搜到、只有相关主题、版本标题或宣传性修辞都返回unverified。不同队伍的比分顺序须对齐。
 决定supported/contradicted时给出 evidenceId 和其中能支撑判断的最短原句 evidenceQuote，
-不能只引标题，quote须出现在该条正文或passages中。explanation用简体中文。
+不能只引标题，quote须出现在该条正文或passages中。explanation用简体中文，
+最多两句话，直接说明核实结果或缺少的资料，不输出内部字段名和复核过程。
+evidenceId 原样复制来源 id。若文字和比分在多行，原样引用连续各行，
+只允许把换行转为空格，不更改比分符号、词序、不跳过中间文字。
 knownFindings是旧流程的候选提醒，不把它们当作事实证据。仅当本次反驳的具体对象、属性、
 变化和适用范围与其中一条完全一致时，将该条原样id放进duplicateOf列表，逐条核对最多24项；
 只在同一段落、提到相同关键词或引用同一页面的不同问题不得归并。不重复或无法确认返回空列表。
@@ -107,6 +114,58 @@ def _key(claim: Claim) -> tuple[str, ...]:
 def _result(claim: Claim, explanation: str) -> FactCheck:
     return FactCheck(id=identity("fact-", list(_key(claim))), statement=claim.statement,
                      verdict="unverified", explanation=explanation, occurrences=claim.occurrences)
+
+
+_WORLDS_CLAIM = re.compile(
+    r"(?P<winner>[A-Za-z0-9]{2,12})\s*(?:战队)?\s*在\s*(?P<year>20\d\d)\s*年?\s*"
+    r"(?:《英雄联盟》|英雄联盟)\s*全球总决赛\s*(?:决赛|总决赛)?(?:中)?\s*以\s*"
+    r"(?P<wins>[0-5])\s*[:：比－-]\s*(?P<losses>[0-5])\s*击败\s*"
+    r"(?P<loser>[A-Za-z0-9]{2,12})\s*[。.!！]?$"
+)
+_WORLDS_FINAL = re.compile(
+    r"(?m)^([A-Z0-9]{2,12})\n([0-5])\n([0-5])\n([A-Z0-9]{2,12})\nWorlds • Finals\nBo5(?=\n|$)"
+)
+
+
+def _worlds_claim(claim: Claim, segments: dict[str, str]) -> tuple[str, str, str, str, str] | None:
+    matches = []
+    for occurrence in claim.occurrences:
+        original = segments[occurrence.segmentId]
+        start = original.index(occurrence.quote)
+        end = start + len(occurrence.quote)
+        for sentence in re.finditer(r"[^。！？\n]+[。！？]?", original):
+            if sentence.start() <= start and end <= sentence.end():
+                match = _WORLDS_CLAIM.fullmatch(sentence.group().strip())
+                if match:
+                    winner, year, wins, losses, loser = match.groups()
+                    matches.append((winner.upper(), year, wins, losses, loser.upper()))
+                break
+    if matches and len(matches) == len(claim.occurrences) and all(match == matches[0] for match in matches):
+        return matches[0]
+    return None
+
+
+def _worlds_score(claim: Claim, match: tuple[str, str, str, str, str],
+                  sources: list[EvidenceRecord]) -> FactCheck | None:
+    winner, year, wins, losses, loser = match
+    for source in sources:
+        if (source.origin != "fetched" or source.url != WORLDS_RESULTS.url
+                or not re.search(rf"\bWorlds\s+{year}\b", source.excerpt)):
+            continue
+        for passage in source.passages or []:
+            for row in _WORLDS_FINAL.finditer(passage):
+                team_one, first_score, second_score, team_two = row.groups()
+                if {team_one, team_two} != {winner, loser}:
+                    continue
+                scores = {team_one: first_score, team_two: second_score}
+                actual = scores[winner], scores[loser]
+                if max(actual) != "3" or min(actual) == "3":
+                    continue
+                agrees = actual == (wins, losses) and actual[0] > actual[1]
+                result = _result(claim, f"官方决赛记录为 {winner} {actual[0]}:{actual[1]} {loser}。")
+                return result.model_copy(update={"verdict": "supported" if agrees else "contradicted",
+                    "evidenceUrl": source.url, "evidenceQuote": row.group(0)})
+    return None
 
 
 def _replacement(duplicate_id: str, source_url: HttpUrl, claim: Claim,
@@ -187,22 +246,37 @@ def check_facts(batches: list[list[Segment]], *, title: str,
 
     results = []
     secret = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()
+    source_deadline = deadline - 20
     for claim in claims.values():
         if not active():
             return [], True
         result = _result(claim, "暂未取得足够的来源资料，无法核实这条说法。")
-        if monotonic() + 8 >= deadline:
+        if monotonic() + 8 >= source_deadline:
             limited = True
             results.append(result)
             continue
         try:
+            worlds = _worlds_claim(claim, segments)
+            if worlds is not None:
+                official = fetch_reference(WORLDS_RESULTS, claim.statement,
+                                           allowed_hosts={"lolesports.com"}, deadline=source_deadline,
+                                           max_bytes=4_000_000, context_blocks=5)
+                score = _worlds_score(claim, worlds, [official]) if official is not None else None
+                if score is not None:
+                    results.append(score)
+                    continue
             sources = collect_fact_sources(claim.query, claim.statement, secret=secret,
-                                           deadline=deadline, active=active)
+                                           deadline=source_deadline, active=active)
             sources = [source for source in sources if source.origin == "fetched"][:3]
             if not sources or not active():
-                limited = limited or monotonic() + 8 >= deadline
+                limited = limited or monotonic() + 8 >= source_deadline
                 results.append(result)
                 continue
+            if worlds is not None:
+                score = _worlds_score(claim, worlds, sources)
+                if score is not None:
+                    results.append(score)
+                    continue
             remaining = int(deadline - monotonic())
             if remaining < 1:
                 limited = True
@@ -213,10 +287,10 @@ def check_facts(batches: list[list[Segment]], *, title: str,
                 "checkedAt": datetime.now(timezone.utc).isoformat(),
                 "occurrences": [{**part.model_dump(), "context": segments[part.segmentId]}
                                 for part in claim.occurrences],
-                "evidence": [source.model_dump(mode="json") for source in sources],
+                "evidence": [source.model_dump(mode="json", exclude={"links"}) for source in sources],
                 "knownFindings": [finding.model_dump(mode="json") for finding in known_findings
                                   if any(part.segmentId == finding.segmentId for part in claim.occurrences)],
-            }, timeout=min(20, remaining))
+            }, timeout=min(30, remaining))
             if not verdict.publiclyVerifiable:
                 continue
             if not verdict.allOccurrencesMatch:
@@ -232,7 +306,8 @@ def check_facts(batches: list[list[Segment]], *, title: str,
             quoted = verdict.evidenceQuote or ""
             matches_source = source is not None and any(quote_exists(quoted, passage)
                 for passage in (source.passages or [source.excerpt]))
-            if verdict.sourcesAgree and verdict.sourceMatchesSubject and matches_source:
+            if (verdict.sourcesAgree and verdict.sourceMatchesSubject and matches_source
+                    and (verdict.verdict != "contradicted" or len(verdict.explanation) <= 500)):
                 result.verdict = verdict.verdict
                 result.explanation = verdict.explanation
                 result.evidenceUrl = source.url
@@ -249,7 +324,10 @@ def check_facts(batches: list[list[Segment]], *, title: str,
                 result.explanation = verdict.explanation
             else:
                 limited = True
-        except (HTTPException, OSError, ValueError, TypeError):
+                logger.info("Fact verdict not verified: verdict=%s, source matched=%s, quote matched=%s, sources agree=%s",
+                            verdict.verdict, verdict.sourceMatchesSubject, matches_source, verdict.sourcesAgree)
+        except (HTTPException, OSError, ValueError, TypeError) as error:
+            logger.info("Fact verification did not finish: %s", type(error).__name__)
             limited = True
         results.append(result)
     return results, limited

@@ -59,6 +59,37 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual(checks[0].verdict, "supported")
         self.assertEqual(checks[0].explanation, "与官方赛果一致。")
 
+    def test_worlds_score_uses_team_order_and_requires_the_same_season(self):
+        official = SOURCE.model_copy(update={
+            "excerpt": "Worlds 2026 Final Trailer",
+            "passages": ["GEN\n1\n3\nBLG\nWorlds • Finals\nBo5"],
+        })
+        with patch.object(fact_check, "fetch_reference", return_value=official) as fetch:
+            self.assert_direct_score(fetch)
+        different_season = official.model_copy(update={"excerpt": "Worlds 2025 Final Trailer"})
+        self.sources.return_value = [different_season]
+        line = self.batches[0][0].text
+        self.complete.side_effect = [{"claims": [claim(quote=line, statement=line)]},
+                                     verdict(verdict="unverified", evidenceId=None, evidenceQuote=None)]
+        with patch.object(fact_check, "fetch_reference", return_value=different_season):
+            answers, _ = self.run_check()
+        self.assertEqual([item.verdict for item in answers], ["unverified"])
+
+    def assert_direct_score(self, fetch):
+        for claimed, expected in (("3:1", "supported"), ("3:0", "contradicted")):
+            with self.subTest(claimed=claimed):
+                line = f"BLG在2026年英雄联盟全球总决赛决赛以{claimed}击败GEN。"
+                self.batches[0][0].text = line
+                self.complete.reset_mock()
+                self.complete.return_value = {"claims": [claim(
+                    quote=f"{claimed}击败GEN", statement=f"2026全球总决赛决赛BLG以{claimed}的比分击败GEN")]}
+                answers, limited = self.run_check()
+                self.assertEqual([item.verdict for item in answers], [expected])
+                self.assertFalse(limited)
+                self.complete.assert_called_once()  # 提取后按官方比分比较，无需模型判断比分顺序
+        self.assertEqual(fetch.call_count, 2)
+        self.sources.assert_not_called()
+
     def test_fetched_quote_is_required_and_conflicts_remain_unverified(self):
         for change in ({"evidenceQuote": "GEN 0 - 3 BLG"}, {"sourcesAgree": False},
                        {"sourceMatchesSubject": False}, {"evidenceId": "unknown"}):

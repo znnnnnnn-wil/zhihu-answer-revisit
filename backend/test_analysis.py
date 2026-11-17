@@ -59,6 +59,21 @@ class AnalysisTests(unittest.TestCase):
         self.assertIn("缺少可核查的版本依据", response.json()["message"])
         self.complete.assert_not_called()
 
+    def test_malformed_candidate_does_not_discard_valid_findings(self):
+        self.complete.return_value = {"findings": [
+            finding(), {**finding(), "affectedVersions": "", "evidenceUrl": ""}, None,
+            finding(summary="另一项有依据的变化"),
+        ]}
+        response = self.client.post("/api/analyze", json=self.payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["findings"], [finding(), finding(summary="另一项有依据的变化")])
+        self.assertIn("部分提醒缺少有效字段", response.json()["message"])
+
+    def test_non_list_findings_still_fail_validation(self):
+        self.complete.return_value = {"findings": "not an array"}
+        response = self.client.post("/api/analyze", json=self.payload)
+        self.assertEqual(response.status_code, 502, response.text)
+
     def test_search_model_failure_falls_back_to_builtin_evidence(self):
         with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": "fixture-search"}):
             self.complete.side_effect = [HTTPError("https://model.test", 429, "fixture secret", None, None), {"findings": [finding()]}]

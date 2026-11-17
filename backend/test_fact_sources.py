@@ -20,6 +20,8 @@ class FactSourceTests(unittest.TestCase):
         self.settings = stack.enter_context(patch.object(fact_sources.llm, "model_settings", return_value=("a", "b", "c")))
         self.choose = stack.enter_context(patch.object(
             fact_sources.llm, "model_response", return_value=fact_sources.SourceHosts(hosts=["lolesports.com"])))
+        self.choose.side_effect = lambda schema, *_args, **_options: (
+            fact_sources.SourceFollowup() if schema is fact_sources.SourceFollowup else self.choose.return_value)
         self.search = stack.enter_context(patch.object(fact_sources, "search_evidence", return_value=([SOURCE], False)))
         self.read = stack.enter_context(patch.object(fact_sources, "fetch_reference",
             return_value=make_record(Evidence(url=SOURCE.url, excerpt="GEN 1 3 BLG Worlds Finals"), "fetched")))
@@ -71,6 +73,31 @@ class FactSourceTests(unittest.TestCase):
         self.assertNotIn("https://bad.test", hosts)
         self.assertNotIn("*.test", hosts)
 
+    def test_followup_reads_literal_links_and_prioritizes_specific_source(self):
+        linked = Evidence(url="https://lolesports.com/en-US/leagues/worlds", excerpt="Worlds results")
+        handbook = make_record(Evidence(url="https://lolesports.com/handbook", excerpt="Season rules"),
+                               "fetched", links=[linked])
+        result = make_record(Evidence(url=linked.url, excerpt="GEN 1 3 BLG"), "fetched")
+        self.search.return_value = [Evidence(url=handbook.url, excerpt="Season handbook")], False
+        self.read.side_effect = [handbook, result]
+        self.choose.side_effect = [fact_sources.SourceHosts(hosts=["lolesports.com"]),
+                                   fact_sources.SourceFollowup(readUrls=[str(linked.url), "https://unknown.test/fake"])]
+        sources = self.collect()
+        self.assertEqual(sources[0], result)
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(str(self.read.call_args.args[0].url), str(linked.url))
+
+    def test_worlds_results_are_read_when_search_only_returns_an_unlinked_handbook(self):
+        handbook = Evidence(url="https://lolesports.com/season/handbook", excerpt="Season rules")
+        self.search.return_value = [handbook], False
+        self.read.side_effect = [
+            make_record(handbook, "fetched"),
+            make_record(Evidence(url=SOURCE.url, excerpt="GEN 1 3 BLG"), "fetched"),
+        ]
+        results = self.collect()
+        self.assertEqual(str(results[0].url), str(SOURCE.url))
+        self.assertEqual(results[0].excerpt, "GEN 1 3 BLG")
+
     def test_no_secret_cancel_or_expired_budget_does_no_work(self):
         for changes in ({"secret": ""}, {"active": lambda: False}, {"deadline": monotonic()}):
             self.assertEqual(self.collect(**changes), [])
@@ -115,8 +142,9 @@ class FactSourceTests(unittest.TestCase):
     def test_fact_context_keeps_adjacent_score_values_and_caps_large_html_reads(self):
         html = "<h2>2026 Worlds Finals</h2>" + "".join(
             "<div>" + part + "</div>" for part in ["Saturday Nov 14", "GEN", "1", "3", "BLG"])
+        html += "<footer><p>Worlds • Finals</p></footer>"
         excerpt, passages = reference_fetch._excerpt(html, True, "", "GEN BLG", "2026 Worlds Finals", 5)
-        self.assertTrue(any("GEN\n1\n3\nBLG" in part for part in passages))
+        self.assertTrue(any("GEN\n1\n3\nBLG\nWorlds • Finals" in part for part in passages))
         self.assertIn("2026 Worlds Finals", excerpt)
         response = unittest.mock.Mock(status=200)
         response.headers = Message()
