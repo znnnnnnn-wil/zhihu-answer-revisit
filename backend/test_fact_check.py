@@ -26,7 +26,7 @@ def verdict(**changes):
     return {"verdict": "contradicted", "explanation": "实际比分为BLG 3:1 GEN。",
             "publiclyVerifiable": True, "allOccurrencesMatch": True, "sourcesAgree": True,
             "sourceMatchesSubject": True,
-            "evidenceId": SOURCE.id, "evidenceQuote": SOURCE.excerpt, **changes}
+            "evidenceId": SOURCE.id, "evidenceFragmentIds": [1], **changes}
 
 
 class FactCheckTests(unittest.TestCase):
@@ -69,10 +69,32 @@ class FactCheckTests(unittest.TestCase):
         quote = "df = df.append(new_rows, ignore_index=True)"
         self.batches = [[Segment(id="body", text=quote)]]
         candidate = claim(quote=quote, statement="append默认原地修改原始DataFrame")
-        self.complete.side_effect = [{"claims": [candidate]}, verdict(directlySupportedByOriginal=False)]
+        self.complete.side_effect = [{"claims": [candidate]}, verdict(directlySupportedByOriginal=False),
+                                     {"asserted": False}]
         checks, limited = self.run_check()
         self.assertEqual((checks, limited), ([], False))
         self.sources.assert_called_once()
+
+    def test_conflicting_original_judgments_do_not_drop_a_claim_the_evidence_refutes(self):
+        text = "This year, Chinese athletes won 41 gold medals in Paris."
+        self.batches = [[Segment(id="body", text=text)]]
+        candidate = claim(quote=text, statement="China won 41 gold medals at Paris 2024",
+                          subject="China", property="Gold medals", value=41, scope="Paris 2024")
+        official = EvidenceRecord(id="medal-tally", url="https://www.olympic.cn/medal-tally",
+                                  excerpt="中国体育代表团在巴黎奥运会上获得40枚金牌。", origin="fetched")
+        self.sources.return_value = [official]
+        self.complete.side_effect = [
+            {"claims": [candidate]},
+            verdict(directlySupportedByOriginal=False, evidenceId=official.id,
+                    explanation="中国体育代表团获得40枚金牌。"),
+            {"asserted": True},
+        ]
+        checks, limited = fact_check.check_facts(self.batches, title="2024 巴黎奥运会")
+        self.assertFalse(limited)
+        self.assertEqual([item.verdict for item in checks], ["contradicted"])
+        self.assertEqual(checks[0].evidenceQuote, official.excerpt)
+        self.assertEqual(self.complete.call_args.args[3], fact_check.ORIGINAL_PROMPT)
+        self.assertNotIn("evidence", self.complete.call_args.args[4])
 
     def test_numeric_medal_claim_values_reach_source_lookup_and_review(self):
         text = "This year, Chinese athletes won 40 gold medals, 27 silver medals, and 24 bronze medals."
@@ -90,7 +112,7 @@ class FactCheckTests(unittest.TestCase):
             if prompt == fact_check.EXTRACT_PROMPT:
                 return {"claims": candidates}
             reviewed.append(payload["statement"])
-            return verdict(verdict="supported", evidenceId=official.id, evidenceQuote=official.excerpt,
+            return verdict(verdict="supported", evidenceId=official.id,
                            explanation="与官方奖牌统计一致。")
 
         self.complete.side_effect = complete
@@ -130,7 +152,7 @@ class FactCheckTests(unittest.TestCase):
         self.sources.return_value = [different_season]
         line = self.batches[0][0].text
         self.complete.side_effect = [{"claims": [claim(quote=line, statement=line)]},
-                                     verdict(verdict="unverified", evidenceId=None, evidenceQuote=None)]
+                                     verdict(verdict="unverified", evidenceId=None, evidenceFragmentIds=[])]
         with patch.object(fact_check, "fetch_reference", return_value=different_season):
             answers, _ = self.run_check()
         self.assertEqual([item.verdict for item in answers], ["unverified"])
@@ -176,7 +198,7 @@ class FactCheckTests(unittest.TestCase):
             with self.subTest(text=text, statement=statement):
                 self.batches[0][0].text = text
                 self.complete.side_effect = [{"claims": [claim(quote=quote, statement=statement)]},
-                                             verdict(verdict="unverified", evidenceId=None, evidenceQuote=None)]
+                                             verdict(verdict="unverified", evidenceId=None, evidenceFragmentIds=[])]
                 with patch.object(fact_check, "fetch_reference", return_value=None) as fetch:
                     checks, _ = self.run_check()
                 if text != score_line:
@@ -211,7 +233,7 @@ class FactCheckTests(unittest.TestCase):
         official = SOURCE.model_copy(update={"excerpt": "Worlds 2026", "passages": ["GEN\n1\n3\nBLG\nWorlds • Finals\nBo5"]})
         self.complete.side_effect = lambda _base, _key, _model, prompt, payload, **_options: (
             {"claims": [duplicate, history]} if prompt == fact_check.EXTRACT_PROMPT else
-            verdict(verdict="unverified", evidenceId=None, evidenceQuote=None)
+            verdict(verdict="unverified", evidenceId=None, evidenceFragmentIds=[])
             if payload["statement"] == history["statement"] else verdict())
         with patch.object(fact_check, "fetch_reference", return_value=official):
             checks, _ = self.run_check()
@@ -219,15 +241,60 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual(checks[-1].statement, history["statement"])
         self.assertEqual([part.segmentId for part in checks[0].occurrences], ["body", "head"])
 
-    def test_fetched_quote_is_required_and_conflicts_remain_unverified(self):
-        for change in ({"evidenceQuote": "GEN 0 - 3 BLG"}, {"sourcesAgree": False},
-                       {"sourceMatchesSubject": False}, {"evidenceId": "unknown"}):
+    def test_fetched_fragment_is_required_and_conflicts_remain_unverified(self):
+        other = SOURCE.model_copy(update={"id": "other", "url": "https://example.com/details"})
+        self.sources.return_value = [SOURCE, other]
+        for change in ({"evidenceFragmentIds": [], "evidenceQuote": SOURCE.excerpt},
+                       {"evidenceFragmentIds": [1, 999]}, {"evidenceFragmentIds": [1, 2]},
+                       {"sourcesAgree": False}, {"sourceMatchesSubject": False}, {"evidenceId": "unknown"}):
             with self.subTest(change=change):
                 self.complete.side_effect = [{"claims": [claim()]}, verdict(**change)]
                 checks, limited = self.run_check()
                 self.assertEqual(checks[0].verdict, "unverified")
                 self.assertIsNone(checks[0].evidenceUrl)
+                self.assertIsNone(checks[0].evidenceQuotes)
                 self.assertTrue(limited)
+
+    def test_pandas_return_value_citations_use_separate_unchanged_source_fragments(self):
+        text = "The append method returns a new DataFrame."
+        self.batches = [[Segment(id="body", text=text)]]
+        candidate = claim(quote=text, statement=text, subject="DataFrame.append", property="returns",
+                          value="new DataFrame", scope="pandas 1.5.3")
+        first = "Append rows of other to the end of caller, returning a new object."
+        second = "A new DataFrame consisting of the rows of caller and the rows of other."
+        source = EvidenceRecord(id="pandas-return", origin="fetched",
+                                url="https://pandas.pydata.org/pandas-docs/version/1.5.3/reference/api/pandas.DataFrame.append.html",
+                                excerpt="pandas 1.5.3 documentation", passages=[f"{first}\nParameters\nReturns\n{second}"])
+        self.sources.return_value = [source]
+        for requested, expected in (([1], [first]), ([4, 1], [first, second])):
+            with self.subTest(requested=requested):
+                self.complete.side_effect = [
+                    {"claims": [candidate]},
+                    verdict(verdict="supported", evidenceId=source.id, evidenceFragmentIds=requested,
+                            evidenceQuote=f"{first}\n{second}", explanation="旧版文档说明返回新对象。"),
+                ]
+                checks, limited = self.run_check()
+                self.assertFalse(limited)
+                self.assertEqual(checks[0].verdict, "supported")
+                self.assertEqual(checks[0].evidenceUrl, source.url)
+                self.assertEqual(checks[0].evidenceQuote, first)
+                self.assertEqual(checks[0].evidenceQuotes, expected)
+                fragments = self.complete.call_args.args[4]["evidence"][0]["fragments"]
+                self.assertEqual(fragments[0], {"id": 1, "text": first})
+                self.assertEqual(fragments[3], {"id": 4, "text": second})
+
+    def test_directory_api_label_alone_cannot_certify_a_dataframe_definition(self):
+        text = "DataFrame stores two-dimensional table data."
+        self.batches = [[Segment(id="body", text=text)]]
+        self.sources.return_value = [EvidenceRecord(id="directory", origin="fetched",
+            url="https://pandas.pydata.org/pandas-docs/version/2.0/reference/frame.html",
+            excerpt="DataFrame reference", passages=["pandas.DataFrame\npandas.DataFrame#"])]
+        self.complete.side_effect = [{"claims": [claim(quote=text, statement=text,
+            subject="pandas.DataFrame", property="purpose", value="two-dimensional table data")]}]
+        checks, _ = self.run_check()
+        self.assertEqual([item.verdict for item in checks], ["unverified"])
+        self.assertIsNone(checks[0].evidenceQuote)
+        self.complete.assert_called_once()
 
     def test_search_snippet_cannot_be_used_as_a_confirmed_source(self):
         self.sources.return_value = [SOURCE.model_copy(update={"origin": "search"})]
@@ -435,7 +502,7 @@ class FactCheckTests(unittest.TestCase):
         source = SOURCE.model_copy(update={"url": old.evidenceUrl,
             "excerpt": "Removed deprecated DataFrame.append(); use concat instead."})
         self.sources.return_value = [source]
-        self.complete.side_effect = [{"claims": [api_claim]}, verdict(evidenceQuote=source.excerpt,
+        self.complete.side_effect = [{"claims": [api_claim]}, verdict(
             duplicateOf=[old.id], explanation="DataFrame.append已被移除，应使用pd.concat。")]
         checks, _ = self.run_check(known_findings=[old])
         self.assertEqual(checks[0].replacesFindingIds, [old.id])
@@ -471,7 +538,7 @@ class FactCheckTests(unittest.TestCase):
         for changes in ({"duplicateOf": []}, {"verdict": "supported", "duplicateOf": [previous.id]},
                         {"sourcesAgree": False, "duplicateOf": [previous.id]},
                         {"sourceMatchesSubject": False, "duplicateOf": [previous.id]},
-                        {"evidenceQuote": "not in source", "duplicateOf": [previous.id]}):
+                        {"evidenceFragmentIds": [999], "duplicateOf": [previous.id]}):
             with self.subTest(changes=changes):
                 self.complete.side_effect = [{"claims": [claim()]}, verdict(**changes)]
                 checks, _ = self.run_check(known_findings=[previous])
