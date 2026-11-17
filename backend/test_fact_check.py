@@ -1,0 +1,177 @@
+from contextlib import ExitStack
+import unittest
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+from backend import fact_check
+from backend.analysis import Finding, Segment
+from backend.grounding import EvidenceRecord
+
+
+def claim(segment_id="body", quote="BLG以3:0击败GEN", **changes):
+    return {"statement": "2026全球总决赛决赛BLG以3:0击败GEN", "subject": "BLG与GEN决赛",
+            "property": "比赛比分", "value": "BLG 3:0 GEN", "scope": "2026全球总决赛决赛",
+            "query": "2026全球总决赛BLG GEN决赛官方赛果", "publiclyVerifiable": True,
+            "occurrences": [{"segmentId": segment_id, "quote": quote}], **changes}
+
+
+SOURCE = EvidenceRecord(id="e-score", url="https://lolesports.com/en-US/leagues/worlds",
+                        excerpt="2026 Final: GEN 1 - 3 BLG", origin="fetched")
+
+
+def verdict(**changes):
+    return {"verdict": "contradicted", "explanation": "实际比分为BLG 3:1 GEN。",
+            "publiclyVerifiable": True, "allOccurrencesMatch": True, "sourcesAgree": True,
+            "sourceMatchesSubject": True,
+            "evidenceId": SOURCE.id, "evidenceQuote": SOURCE.excerpt, **changes}
+
+
+class FactCheckTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(fact_check.llm, "model_settings", return_value=("base", "key", "model")))
+        self.complete = stack.enter_context(patch.object(fact_check.llm, "complete_json"))
+        self.sources = stack.enter_context(patch.object(fact_check, "collect_fact_sources", return_value=[SOURCE]))
+        self.batches = [[Segment(id="body", text="BLG以3:0击败GEN。今晚我和女儿吃了饭。")]]
+
+    def run_check(self, **kwargs):
+        return fact_check.check_facts(self.batches, title="赛后讨论", **kwargs)
+
+    def test_only_contradicted_public_fact_retains_evidence_and_exact_location(self):
+        self.complete.side_effect = [{"claims": [claim(), claim(
+            quote="今晚我和女儿吃了饭", publiclyVerifiable=False)]}, verdict()]
+        checks, limited = self.run_check()
+        self.assertFalse(limited)
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0].verdict, "contradicted")
+        self.assertEqual(checks[0].occurrences[0].quote, "BLG以3:0击败GEN")
+        self.assertEqual(checks[0].evidenceQuote, SOURCE.excerpt)
+        self.assertEqual(self.sources.call_args.args[0], claim()["query"])
+
+    def test_supported_claim_uses_same_original_location(self):
+        self.batches[0][0].text = "BLG以3:1击败GEN"
+        self.complete.side_effect = [{"claims": [claim(value="BLG 3:1 GEN", quote="BLG以3:1击败GEN",
+                                                     statement="2026全球总决赛决赛BLG以3:1击败GEN")]},
+                                     verdict(verdict="supported", explanation="与官方赛果一致。")]
+        checks, _ = self.run_check()
+        self.assertEqual(checks[0].verdict, "supported")
+        self.assertEqual(checks[0].explanation, "与官方赛果一致。")
+
+    def test_fetched_quote_is_required_and_conflicts_remain_unverified(self):
+        for change in ({"evidenceQuote": "GEN 0 - 3 BLG"}, {"sourcesAgree": False},
+                       {"sourceMatchesSubject": False}, {"evidenceId": "unknown"}):
+            with self.subTest(change=change):
+                self.complete.side_effect = [{"claims": [claim()]}, verdict(**change)]
+                checks, limited = self.run_check()
+                self.assertEqual(checks[0].verdict, "unverified")
+                self.assertIsNone(checks[0].evidenceUrl)
+                self.assertTrue(limited)
+
+    def test_search_snippet_cannot_be_used_as_a_confirmed_source(self):
+        self.sources.return_value = [SOURCE.model_copy(update={"origin": "search"})]
+        self.complete.side_effect = [{"claims": [claim()]}]
+        checks, _ = self.run_check()
+        self.assertEqual(checks[0].verdict, "unverified")
+        self.assertEqual(self.complete.call_count, 1)
+
+    def test_unknown_and_ambiguous_original_quotes_are_rejected(self):
+        self.batches[0][0].text = "BLG以3:0击败GEN；BLG以3:0击败GEN"
+        self.complete.return_value = {"claims": [claim(), claim(segment_id="unknown"),
+                                               claim(quote="not present")]}
+        checks, limited = self.run_check()
+        self.assertEqual(checks, [])
+        self.assertTrue(limited)
+        self.sources.assert_not_called()
+
+    def test_same_fact_across_title_and_body_merges_but_different_attribute_stays_separate(self):
+        self.batches = [[Segment(id="revisit-title", text="BLG以3:0击败GEN")], self.batches[0]]
+        self.batches[1][0].text += "决赛耗时3小时。"
+        duration = claim(property="比赛用时", value="3小时", statement="决赛耗时3小时", quote="决赛耗时3小时")
+        self.complete.side_effect = [{"claims": [claim(segment_id="revisit-title")]},
+                                     {"claims": [claim(), duration]}, verdict(), verdict()]
+        checks, _ = self.run_check()
+        self.assertEqual(len(checks), 2)
+        self.assertEqual([part.segmentId for part in checks[0].occurrences], ["revisit-title", "body"])
+        self.assertNotEqual(checks[0].id, checks[1].id)
+
+    def test_semantically_mismatched_occurrences_are_never_confirmed_together(self):
+        self.batches = [[Segment(id="one", text="claim one"), Segment(id="two", text="claim two")]]
+        mixed = claim(occurrences=[{"segmentId": "one", "quote": "claim one"},
+                                   {"segmentId": "two", "quote": "claim two"}])
+        self.complete.side_effect = [{"claims": [mixed]}, verdict(allOccurrencesMatch=False)]
+        checks, limited = self.run_check()
+        self.assertTrue(limited)
+        self.assertEqual([item.verdict for item in checks], ["unverified", "unverified"])
+        self.assertEqual([len(item.occurrences) for item in checks], [1, 1])
+
+    def test_no_claims_skips_research_and_private_verdict_is_discarded(self):
+        self.complete.return_value = {"claims": []}
+        self.assertEqual(self.run_check(), ([], False))
+        self.sources.assert_not_called()
+        self.complete.side_effect = [{"claims": [claim()]}, verdict(publiclyVerifiable=False)]
+        self.assertEqual(self.run_check(), ([], False))
+
+    def test_stop_and_provider_failure_report_incomplete_coverage(self):
+        self.assertEqual(fact_check.check_facts(self.batches, title="", active=lambda: False), ([], True))
+        self.complete.assert_not_called()
+        self.complete.side_effect = HTTPException(502, "temporary")
+        self.assertEqual(self.run_check(), ([], True))
+
+    def test_same_version_issue_is_replaced_only_after_independent_source_verification(self):
+        old = Finding(segmentId="body", quote="df.append(new_row)", summary="DataFrame.append已移除",
+                      affectedVersions="pandas 2.0+", suggestion="使用pd.concat",
+                      evidenceUrl="https://pandas.pydata.org/docs/whatsnew/v2.0.0.html#removed")
+        self.batches = [[Segment(id="body", text="调用df.append(new_row)添加一行。")]]
+        api_claim = claim(subject="pandas.DataFrame.append", property="可用性", value="可用",
+                          scope="pandas 2.0+", statement="pandas 2.0可以调用df.append(new_row)",
+                          quote="调用df.append(new_row)添加一行")
+        source = SOURCE.model_copy(update={"url": old.evidenceUrl,
+            "excerpt": "Removed deprecated DataFrame.append(); use concat instead."})
+        self.sources.return_value = [source]
+        self.complete.side_effect = [{"claims": [api_claim]}, verdict(evidenceQuote=source.excerpt,
+            duplicateOf=[old.id], explanation="DataFrame.append已被移除，应使用pd.concat。")]
+        checks, _ = self.run_check(known_findings=[old])
+        self.assertEqual(checks[0].replacesFindingIds, [old.id])
+        self.assertEqual(len(checks[0].occurrences), 2)
+        self.assertNotIn("replacesFindingIds", checks[0].model_dump())
+        extracted_payload = self.complete.call_args_list[0].args[4]
+        self.assertEqual(extracted_payload["knownFindings"][0]["id"], old.id)
+        verified_payload = self.complete.call_args_list[1].args[4]
+        self.assertEqual(verified_payload["knownFindings"][0]["quote"], old.quote)
+
+    def test_multiple_certified_locations_replace_only_overlapping_same_source_findings(self):
+        def previous(segment_id, quote, **changes):
+            data = dict(segmentId=segment_id, quote=quote, summary="旧方法已移除",
+                        affectedVersions="2.0+", suggestion="改用新方法", evidenceUrl=str(SOURCE.url))
+            return Finding(**(data | changes))
+        self.batches = [[Segment(id="one", text="df.append(a)，费用是10元。"),
+                         Segment(id="two", text="df.append(b)")]]
+        one = previous("one", "df.append(a)")
+        two = previous("two", "df.append(b)", evidenceUrl=str(SOURCE.url) + "#other-section")
+        other_fact = previous("one", "费用是10元", summary="价格已调整")
+        wrong_source = previous("one", "df.append(a)", evidenceUrl="https://docs.python.org/3/")
+        api_claim = claim(occurrences=[{"segmentId": "one", "quote": one.quote},
+                                       {"segmentId": "two", "quote": two.quote}])
+        self.complete.side_effect = [{"claims": [api_claim]}, verdict(duplicateOf=[
+            one.id, two.id, other_fact.id, wrong_source.id, "invented", one.id])]
+        checks, _ = self.run_check(known_findings=[one, two, other_fact, wrong_source])
+        self.assertEqual(checks[0].replacesFindingIds, [one.id, two.id])
+        self.assertEqual(len(checks[0].occurrences), 2)
+
+    def test_unrelated_or_unconfirmed_findings_remain_independent(self):
+        previous = Finding(segmentId="body", quote="BLG以3:0击败GEN", summary="另一个属性变化",
+                           affectedVersions="2026", suggestion="单独修改", evidenceUrl=SOURCE.url)
+        for changes in ({"duplicateOf": []}, {"verdict": "supported", "duplicateOf": [previous.id]},
+                        {"sourcesAgree": False, "duplicateOf": [previous.id]},
+                        {"sourceMatchesSubject": False, "duplicateOf": [previous.id]},
+                        {"evidenceQuote": "not in source", "duplicateOf": [previous.id]}):
+            with self.subTest(changes=changes):
+                self.complete.side_effect = [{"claims": [claim()]}, verdict(**changes)]
+                checks, _ = self.run_check(known_findings=[previous])
+                self.assertEqual(checks[0].replacesFindingIds, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
