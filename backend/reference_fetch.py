@@ -96,6 +96,8 @@ class _Text(HTMLParser):
             return
         if tag == "title":
             self.in_title = False
+        if tag in {"td", "th"}:
+            self.current.append(" ")
         if tag in self.blocks_at:
             self.flush()
 
@@ -326,7 +328,10 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
                 connection = None
                 if not location:
                     return None
-                url = urljoin(url, location)
+                destination = urljoin(url, location)
+                if "#" not in location:
+                    destination = urlsplit(destination)._replace(fragment=parts.fragment).geturl()
+                url = destination
                 continue
             mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
             encoding = response.getheader("Content-Encoding", "identity").strip().lower()

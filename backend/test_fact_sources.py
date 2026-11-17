@@ -45,6 +45,24 @@ class FactSourceTests(unittest.TestCase):
         self.assertEqual([str(item.url) for item in result], [api])
         self.search.assert_not_called()
         self.assertTrue(self.read.call_args.kwargs["allow_gzip"])
+        self.assertTrue(self.read.call_args.args[1].startswith("pandas.DataFrame.append\n"))
+
+    def test_exact_api_identity_reaches_excerpt_selection_with_broad_original_statement(self):
+        url = "https://docs.python.org/3/tutorial/datastructures.html#methods"
+        self.choose.return_value = fact_sources.SourceHosts(hosts=["docs.python.org"],
+                                                          referenceUrls=[url], identifiers=["list.append"])
+        html = '<h2 id="methods">List methods</h2><p>list.append(x)</p><p>Add an item to the end.</p>'
+        html += ''.join('<p>Other list operations and examples ' + 'unrelated ' * 120 + '</p>' for _ in range(20))
+
+        def read(item, hint, **options):
+            excerpt, passages = reference_fetch._excerpt(html, True, "methods", item.excerpt, hint, 5)
+            return make_record(Evidence(url=item.url, excerpt=excerpt[:3000]), "fetched", passages=passages)
+
+        self.read.side_effect = read
+        result = self.collect()
+        self.assertEqual(len(result), 1)
+        self.assertIn("list.append(x)", "\n".join(result[0].passages))
+        self.search.assert_not_called()
 
     def test_unrelated_directory_is_excluded_and_historical_api_can_be_found_in_followup(self):
         directory = "https://pandas.pydata.org/pandas-docs/version/2.0/reference/frame.html"
@@ -79,6 +97,83 @@ class FactSourceTests(unittest.TestCase):
         self.read.return_value = make_record(Evidence(url=valid, excerpt="list.append adds an item"), "fetched")
         self.assertEqual(len(self.collect()), 1)
         self.assertEqual(self.search.call_count, 2)
+
+    def test_qualified_api_names_match_exact_suffix_without_accepting_similar_methods(self):
+        url = "https://pandas.pydata.org/reference/api/pandas.DataFrame.append.html"
+        for text, expected in (("pandas.DataFrame.append returns a new object", 1),
+                               ("DataFrame.append returns a new object", 1),
+                               ("SimilarDataFrame.append returns another object", 0),
+                               ("pandas.DataFrame.append_other returns another object", 0)):
+            with self.subTest(text=text):
+                records = [make_record(Evidence(url=url, excerpt=text), "fetched")]
+                self.assertEqual(len(fact_sources._relevant_records(records, ["DataFrame.append"])), expected)
+        records = [make_record(Evidence(url=url, excerpt="China won 40 gold medals"), "fetched")]
+        self.assertEqual(fact_sources._relevant_records(records, ["中国队"]), records)
+
+    def test_followup_reads_official_method_page_even_when_link_index_omits_it(self):
+        directory = "https://pandas.pydata.org/pandas-docs/version/1.5.3/user_guide/merging.html"
+        api = "https://pandas.pydata.org/pandas-docs/version/1.5.3/reference/api/pandas.DataFrame.append.html"
+        self.choose.side_effect = [
+            fact_sources.SourceHosts(hosts=["pandas.pydata.org"], identifiers=["DataFrame.append"]),
+            fact_sources.SourceFollowup(readUrls=[api, "https://other.test/method"]),
+        ]
+        self.search.return_value = [Evidence(url=directory, excerpt="Merging guide")], False
+        self.read.side_effect = [make_record(Evidence(url=directory, excerpt="Use pandas.concat"), "fetched"),
+                                 make_record(Evidence(url=api, excerpt="pandas.DataFrame.append returns a new object"), "fetched")]
+        result = self.collect()
+        self.assertEqual([str(record.url) for record in result], [api])
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(str(self.read.call_args.args[0].url), api)
+        self.assertEqual(self.choose.call_args.args[3]["hosts"], ["pandas.pydata.org"])
+        self.assertEqual(self.read.call_args.kwargs["allowed_hosts"], {"pandas.pydata.org"})
+
+    def test_missing_stable_api_uses_an_observed_official_archive_version(self):
+        base = "https://pandas.pydata.org/pandas-docs"
+        api_path = "/reference/api/pandas.DataFrame.append.html"
+        missing = f"{base}/stable{api_path}"
+        archive = f"{base}/version/1.5.3{api_path}"
+        self.choose.return_value = fact_sources.SourceHosts(hosts=["pandas.pydata.org"],
+            referenceUrls=[missing], identifiers=["DataFrame.append"])
+        self.search.return_value = ([Evidence(url=f"{base}/version/1.5.3/user_guide/merging.html",
+                                             excerpt="Merging guide")], False)
+        record = make_record(Evidence(url=archive, excerpt="DataFrame.append returns a new object"), "fetched")
+        self.read.side_effect = [None, record]
+        self.assertEqual(self.collect(), [record])
+        self.assertEqual([str(call.args[0].url) for call in self.read.call_args_list], [missing, archive])
+
+    def test_empty_primary_publisher_can_search_another_official_publisher(self):
+        original = "https://organizer.example/medal-table"
+        alternate = "https://committee.example/detailed-tally"
+        failed_url = "https://committee.example/results"
+        self.choose.side_effect = [
+            fact_sources.SourceHosts(hosts=["organizer.example"], referenceUrls=[original]),
+            fact_sources.SourceFollowup(hosts=["committee.example", "127.0.0.1"],
+                readUrls=[failed_url, "https://unapproved.example/table"], query="Paris 2024 official medal table"),
+        ]
+        item = Evidence(url=alternate, excerpt="Medal table")
+        record = make_record(Evidence(url=alternate, excerpt="China 40 gold 27 silver 24 bronze"), "fetched")
+        self.search.side_effect = [([], False), ([item], False)]
+        self.read.side_effect = [None, None, record]
+        self.assertEqual(self.collect(), [record])
+        self.assertEqual(self.choose.call_args.args[3]["attemptedUrls"], [original])
+        self.assertEqual(self.search.call_args.args[0].queries[0].hosts, ["committee.example", "organizer.example"])
+        self.assertEqual([str(call.args[0].url) for call in self.read.call_args_list],
+                         [original, failed_url, alternate])
+        self.assertEqual(self.read.call_args.kwargs["allowed_hosts"], {"committee.example", "organizer.example"})
+
+    def test_a_readable_landing_page_does_not_skip_fact_source_followup(self):
+        landing = "https://organizer.example/games"
+        detailed = "https://committee.example/medal-tally"
+        self.choose.side_effect = [
+            fact_sources.SourceHosts(hosts=["organizer.example"], referenceUrls=[landing]),
+            fact_sources.SourceFollowup(hosts=["committee.example"], readUrls=[detailed]),
+        ]
+        self.search.return_value = ([], False)
+        navigation = make_record(Evidence(url=landing, excerpt="Past games · Paris 2024"), "fetched")
+        tally = make_record(Evidence(url=detailed, excerpt="Paris 2024: China 40 gold medals"), "fetched")
+        self.read.side_effect = [navigation, tally]
+        self.assertEqual(self.collect(), [tally, navigation])
+        self.assertEqual(self.choose.call_args.args[3]["evidence"][0]["excerpt"], navigation.excerpt)
 
     def test_official_domain_selection_keeps_original_query_and_downloaded_text(self):
         result = self.collect()
