@@ -5,7 +5,7 @@ import { sendPageMessage } from '../messaging';
 import { isActiveCheck, isZhihuContent } from '../protocol';
 import { parseZhihuSource } from '../zhihu-url';
 import { findingCards } from './finding-groups';
-import type { CheckState, Finding, IssueGroup, PageContent } from '../protocol';
+import type { CheckState, FactCheck, Finding, IssueGroup, PageContent } from '../protocol';
 
 export interface PageSnapshot {
   tabId: number;
@@ -23,8 +23,8 @@ function describeCheck(state?: CheckState): string {
   const withReview = (message: string) => reviewMessage ? `${message}${reviewMessage}` : message;
   switch (state.phase) {
     case 'classifying': return '正在判断这篇内容是否为教程…';
-    case 'checking': return '正在核对教程里的版本变化…';
-    case 'skipped': return '这篇内容未识别为教程，你可以手动检查。';
+    case 'checking': return '正在查找资料并核对内容…';
+    case 'skipped': return '已跳过自动版本检查，你可以手动核查内容。';
     case 'stopped': return withReview(state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。');
     case 'failed': return state.message || '检查未完成，请重试。';
     case 'completed': {
@@ -45,6 +45,16 @@ function describeCheck(state?: CheckState): string {
       } else {
         outcome = '检查已完成，暂未发现有依据的版本问题。';
       }
+      if (state.factChecks) {
+        const counts = { supported: 0, contradicted: 0, unverified: 0 };
+        for (const fact of state.factChecks) counts[fact.verdict]++;
+        const summary = state.factChecks.length
+          ? `发现 ${counts.contradicted} 个事实问题。${counts.supported} 条说法与来源一致，${counts.unverified} 条暂无法核实。`
+          : state.factCoverageLimited ? '事实核查未取得可用结果。' : '本次未识别到可独立核查的事实说法。';
+        const versionNote = state.findings.length ? outcome : '';
+        const coverage = state.factCoverageLimited ? '部分内容未完成事实核查。' : '';
+        outcome = summary + versionNote + coverage;
+      }
       return withReview(state.omittedCharacters ? `${outcome}本次只检查了部分正文。` : outcome);
     }
   }
@@ -56,6 +66,8 @@ export function usePageSession(client = browser) {
   const serviceUrl = ref(DEFAULT_BACKEND_URL);
   const findings = ref<Finding[]>([]);
   const groups = ref<IssueGroup[]>([]);
+  const factChecks = ref<FactCheck[]>([]);
+  const selectedFactId = ref('');
   const checkId = ref('');
   const status = ref('');
   const checkStatus = ref('');
@@ -95,6 +107,8 @@ export function usePageSession(client = browser) {
     busy.value = false;
     findings.value = [];
     groups.value = [];
+    factChecks.value = [];
+    selectedFactId.value = '';
     checkId.value = '';
     checkStatus.value = '';
     for (const listener of resets) listener();
@@ -111,9 +125,23 @@ export function usePageSession(client = browser) {
     const checking = isActiveCheck(state);
     findings.value = checking ? [] : state?.findings ?? [];
     groups.value = checking ? [] : state?.groups ?? [];
+    factChecks.value = state?.phase === 'completed' ? state.factChecks ?? [] : [];
     checkId.value = state?.id ?? '';
     busy.value = checking;
     checkStatus.value = describeCheck(state);
+  }
+
+  async function selectFact(marker: unknown) {
+    const snapshot = capture();
+    if (!snapshot || typeof marker !== 'object' || marker === null) return;
+    const selected = marker as { id?: string; checkId?: string; url?: string; serviceUrl?: string; timestamp?: number };
+    if (selected.url !== snapshot.url || selected.serviceUrl !== snapshot.serviceUrl
+      || typeof selected.timestamp !== 'number' || Date.now() - selected.timestamp > 30_000) return;
+    await readCheck();
+    if (!isAnalysisCurrent(snapshot) || selected.checkId !== checkId.value
+      || !factChecks.value.some(fact => fact.id === selected.id)) return;
+    selectedFactId.value = selected.id!;
+    await client.storage.session.remove('fact-' + snapshot.tabId);
   }
 
   async function refresh() {
@@ -145,6 +173,7 @@ export function usePageSession(client = browser) {
     if (!extracted) {
       findings.value = [];
       groups.value = [];
+      factChecks.value = [];
       checkId.value = '';
       checkStatus.value = '';
       busy.value = false;
@@ -153,6 +182,8 @@ export function usePageSession(client = browser) {
     }
     const snapshot = capture();
     if (!snapshot) return;
+    const factMarker = await client.storage.session.get('fact-' + snapshot.tabId);
+    if (currentRefresh() && isCurrent(snapshot)) await selectFact(factMarker['fact-' + snapshot.tabId]);
     for (const listener of pageLoads) {
       await listener(snapshot, () => currentRefresh() && isCurrent(snapshot));
       if (!currentRefresh()) return;
@@ -167,6 +198,8 @@ export function usePageSession(client = browser) {
     busy.value = true;
     findings.value = [];
     groups.value = [];
+    factChecks.value = [];
+    selectedFactId.value = '';
     checkId.value = '';
     status.value = '';
     for (const listener of analysisStarts) listener();
@@ -221,11 +254,16 @@ export function usePageSession(client = browser) {
   }
   const onTabActivated = () => { void refresh(); };
   const onStorageChanged: Parameters<typeof client.storage.onChanged.addListener>[0] = (changes, area) => {
+    if (area === 'session' && activeTabId.value !== undefined) {
+      const marker = changes['fact-' + activeTabId.value]?.newValue;
+      if (marker) void selectFact(marker);
+      return;
+    }
     if (area !== 'local' || !changes[BACKEND_URL_KEY]) return;
     refreshNumber++;
     reset();
     serviceUrl.value = '';
-    status.value = '服务地址已切换，请重新检查教程。';
+    status.value = '服务地址已切换，请重新核查内容。';
     void refresh();
   };
 
@@ -249,7 +287,7 @@ export function usePageSession(client = browser) {
     analysisStarts.clear();
   });
 
-  return { page, activeTabId, serviceUrl, findings, groups, checkId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  return { page, activeTabId, serviceUrl, findings, groups, factChecks, selectedFactId, checkId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
     refresh, readCheck, analyze, stopAnalysis, reloadPage, capture, isCurrent, isAnalysisCurrent,
     onReset(listener: () => void) { resets.add(listener); },
     onPageLoaded(listener: PageLoaded) { pageLoads.add(listener); },

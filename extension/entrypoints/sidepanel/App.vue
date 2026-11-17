@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { browser } from 'wxt/browser';
-import { computed } from 'vue';
+import { computed, nextTick, watch } from 'vue';
 import { safeLink } from '../../src/sidepanel/safe-link';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
 import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
 import { useCorrections } from '../../src/sidepanel/use-corrections';
 import { useConfirmations } from '../../src/sidepanel/use-confirmations';
 import { findingCards } from '../../src/sidepanel/finding-groups';
-import type { Finding } from '../../src/types';
+import type { FactCheck, Finding } from '../../src/types';
 
 const session = usePageSession();
 const {
-  page, serviceUrl, findings, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  page, serviceUrl, findings, factChecks, selectedFactId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
   refresh, readCheck, analyze, stopAnalysis, reloadPage,
 } = session;
 const {
@@ -23,11 +23,30 @@ const {
   selectSharedCorrection, locateFinding, share, withdraw,
 } = useCorrections(session, browser, false);
 const confirmationCards = computed(() => findingCards(session.findings.value, session.groups.value));
+const factSections = computed(() => [
+  { verdict: 'contradicted', title: '与来源不符的说法', items: factChecks.value.filter(item => item.verdict === 'contradicted') },
+  { verdict: 'supported', title: '与来源一致的说法', items: factChecks.value.filter(item => item.verdict === 'supported') },
+  { verdict: 'unverified', title: '暂无法核实的说法', items: factChecks.value.filter(item => item.verdict === 'unverified') },
+].filter(section => section.items.length));
 const { confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation } = useConfirmations(session);
 
 function onFindingCardClick(finding: Finding) {
   if (window.getSelection()?.isCollapsed !== false) void locateFinding(finding);
 }
+
+function factLocationFailed(fact: FactCheck) {
+  return fact.occurrences.some(item => unlocatedFinding.value === item);
+}
+
+watch(selectedFactId, async id => {
+  if (!id) return;
+  await nextTick();
+  const card = document.getElementById('fact-' + id);
+  const group = card?.closest<HTMLDetailsElement>('details.fact-group');
+  if (group) group.open = true;
+  card?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  selectedFactId.value = '';
+});
 </script>
 
 <template>
@@ -43,7 +62,7 @@ function onFindingCardClick(finding: Finding) {
         <p v-if="page.title">{{ page.title }}</p>
       </div>
       <button v-if="busy" class="check" type="button" @click="stopAnalysis">停止检查</button>
-      <button v-else class="primary check" type="button" :disabled="confirming !== null" @click="analyze">检查版本变化</button>
+      <button v-else class="primary check" type="button" :disabled="confirming !== null" @click="analyze">核查内容</button>
       <div v-if="pageNeedsReload" class="notice" role="status">
         <p>请刷新知乎页面，重新读取正文。</p>
         <button class="reload" type="button" :disabled="reloadingPage" @click="reloadPage">刷新文章</button>
@@ -90,6 +109,28 @@ function onFindingCardClick(finding: Finding) {
         </div>
       </details>
 
+      <component :is="section.verdict === 'contradicted' ? 'section' : 'details'"
+        v-for="section in factSections" :key="section.verdict" class="fact-group">
+        <h2 v-if="section.verdict === 'contradicted'">{{ section.title }}</h2>
+        <summary v-else>{{ section.title }}（{{ section.items.length }}）</summary>
+        <article v-for="fact in section.items" :id="'fact-' + fact.id" :key="fact.id"
+          class="card fact-card" :class="{ 'fact-problem': fact.verdict === 'contradicted' }">
+          <strong>{{ fact.statement }}</strong>
+          <p class="fact-explanation">{{ fact.explanation }}</p>
+          <blockquote v-if="fact.evidenceQuote">{{ fact.evidenceQuote }}</blockquote>
+          <a v-if="safeLink(fact.evidenceUrl ?? '')" :href="safeLink(fact.evidenceUrl ?? '')"
+            target="_blank" rel="noopener noreferrer">查看参考来源 ↗</a>
+          <div class="fact-locations">
+            <button v-for="(occurrence, index) in fact.occurrences"
+              :key="occurrence.segmentId + occurrence.quote" class="link member-location" type="button"
+              @click="locateFinding(occurrence)">
+              {{ fact.occurrences.length > 1 ? '定位原文 ' + (index + 1) : '定位原文' }}
+            </button>
+          </div>
+          <p v-if="factLocationFailed(fact)" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
+        </article>
+      </component>
+
       <section v-if="confirmationCards.length">
         <h2>版本提醒</h2>
         <article v-for="card in confirmationCards" :key="card.id"
@@ -135,7 +176,7 @@ function onFindingCardClick(finding: Finding) {
         </article>
       </section>
     </template>
-    <p v-else class="notice">打开一篇知乎专栏文章或具体回答，再检查教程。</p>
+    <p v-else class="notice">打开一篇知乎专栏文章或具体回答，再核查内容。</p>
   </main>
 </template>
 
@@ -193,4 +234,10 @@ a { color: #1c57ca; font-size: 12px; }
 .finding-locations[open] > summary { margin-bottom: 10px; }
 .finding-member + .finding-member { border-top: 1px solid #e0e7f1; margin-top: 12px; padding-top: 12px; }
 .member-location { font-size: 12px; }
+.fact-explanation { margin: 8px 0; white-space: pre-wrap; }
+.fact-problem { border-color: #b8c9e8; }
+.fact-locations { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
+.fact-group > summary { margin-bottom: 0; }
+.fact-group[open] > summary { margin-bottom: 12px; }
+.fact-group > .fact-card:last-child { margin-bottom: 0; }
 </style>

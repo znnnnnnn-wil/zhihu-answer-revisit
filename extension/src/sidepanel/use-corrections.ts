@@ -3,14 +3,14 @@ import { browser } from 'wxt/browser';
 import { correctionKey, groupCorrections } from '../corrections';
 import { sendApiMessage, sendPageMessage } from '../messaging';
 import { findingCards } from './finding-groups';
-import type { Finding, SelectedCorrection, SharedCorrection } from '../protocol';
+import type { FactOccurrence, Finding, SelectedCorrection, SharedCorrection } from '../protocol';
 import type { PageSession, PageSnapshot } from './use-page-session';
 
 export function useCorrections(session: PageSession, client = browser, loadShared = true) {
   const shared = ref<SharedCorrection[]>([]);
   const selectedCorrection = ref<SharedCorrection | null>(null);
   const locationError = ref('');
-  const unlocatedFinding = shallowRef<Finding>();
+  const unlocatedFinding = shallowRef<FactOccurrence>();
   const connection = ref('');
   const sharing = ref<number | null>(null);
   const sharedGroups = computed(() => groupCorrections(shared.value));
@@ -45,7 +45,7 @@ export function useCorrections(session: PageSession, client = browser, loadShare
     }
   }
 
-  async function locateFinding(finding: Finding) {
+  async function locateFinding(finding: FactOccurrence) {
     const snapshot = session.capture();
     const checkId = session.checkId.value;
     if (!snapshot || !checkId) return;

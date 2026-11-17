@@ -61,6 +61,7 @@ export type PageResponse<T extends PageRequest> = PageResponseMap[T['type']];
 
 export type RuntimeNotification =
   | { type: 'open-correction'; correction: SharedCorrection; serviceUrl: string }
+  | { type: 'open-fact-check'; id: string; checkId: string; serviceUrl: string }
   | { type: 'check-updated' };
 export type RuntimeRequest = ApiRequest | RuntimeNotification;
 export type RuntimeResponse<T extends RuntimeRequest> = T extends ApiRequest ? ApiResponse<T> : void;
@@ -86,5 +87,5 @@ export function isPageRequest(value: unknown): value is PageRequest {
 
 export function isRuntimeRequest(value: unknown): value is RuntimeRequest {
   const type = messageType(value);
-  return isApiRequest(value) || type === 'open-correction' || type === 'check-updated';
+  return isApiRequest(value) || type === 'open-correction' || type === 'open-fact-check' || type === 'check-updated';
 }

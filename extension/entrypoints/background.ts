@@ -93,5 +93,12 @@ export default defineBackground(() => {
         correction: message.correction, serviceUrl: message.serviceUrl, url: sender.url, timestamp: Date.now(),
       } });
     }
+    if (isRuntimeRequest(message) && message.type === 'open-fact-check' && sender.tab?.id !== undefined) {
+      const tabId = sender.tab.id;
+      void browser.sidePanel.open({ tabId }).catch(console.warn);
+      void browser.storage.session.set({ ['fact-' + tabId]: {
+        id: message.id, checkId: message.checkId, serviceUrl: message.serviceUrl, url: sender.url, timestamp: Date.now(),
+      } });
+    }
   });
 });

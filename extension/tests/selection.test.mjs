@@ -9,6 +9,47 @@ import { browserModule } from './helpers/browser-module.mjs';
 
 const browser = process.env.ZHIHU_TEST_BROWSER;
 
+test('事实标记使用准确标题或段落，拒绝缺失锚点和重复引文', { skip: !browser }, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'zhihu-fact-location-'));
+  try {
+    const fixture = join(directory, 'facts.html');
+    writeFileSync(fixture, `<!doctype html><meta charset="utf-8">
+      <h1 id="heading">Final score 3:0</h1><article class="Post-RichText">
+        <p id="one">Final score 3:0</p><p id="two">Final score 3:0</p>
+        <p id="ambiguous">3:0 and 3:0</p></article><pre id="result"></pre><script>
+      const api = ${browserModule('src/content.ts')};
+      Object.defineProperty(document, 'URL', { value: 'https://zhuanlan.zhihu.com/p/123' });
+      const sourceUrl = document.URL;
+      const heading = document.getElementById('heading');
+      const problem = {id:'fact',sourceUrl,quote:'3:0',summary:'Actual score 3:1',
+        affectedVersions:'',suggestion:'3:1',evidenceUrl:'https://lolesports.com/'};
+      const marked = api.renderCorrections([problem],()=>{},[{id:'fact',target:heading}]);
+      const titleLocated = api.locateCorrection(problem,heading,true);
+      const missing = api.renderCorrections([problem],()=>{},[{id:'fact'}]);
+      const ambiguous = api.renderCorrections([problem],()=>{},[
+        {id:'fact',target:document.getElementById('ambiguous')}]);
+      const ambiguousLocated = api.locateCorrection(problem,document.getElementById('ambiguous'),true);
+      const paragraph = api.renderCorrections([problem],()=>{},[
+        {id:'fact',target:document.getElementById('two')}]);
+      document.getElementById('result').textContent=JSON.stringify(
+        {marked,titleLocated,missing,ambiguous,ambiguousLocated,paragraph});
+      </script>`);
+    const run = spawnSync(browser, ['--headless=new', '--disable-gpu', '--no-first-run',
+      '--disable-background-networking', '--user-data-dir=' + join(directory, 'profile'),
+      '--dump-dom', pathToFileURL(fixture).href],
+    { windowsHide: true, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 0, run.error?.message || run.stderr);
+    const output = run.stdout.match(/<pre id="result">(.*?)<\/pre>/s);
+    assert.ok(output);
+    assert.deepEqual(JSON.parse(output[1]), {
+      marked:1,titleLocated:true,missing:0,ambiguous:0,ambiguousLocated:false,paragraph:1,
+    });
+  } finally {
+    assert.ok(directory.startsWith(join(tmpdir(), 'zhihu-fact-location-')));
+    rmSync(directory, {recursive:true,force:true});
+  }
+});
+
 test('真实浏览器读取跨段正文并保留代码格式', { skip: !browser }, () => {
   const contentModule = browserModule('src/content.ts');
   const css = readFileSync(new URL('../src/markers.css', import.meta.url), 'utf8');
