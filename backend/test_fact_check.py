@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -90,6 +91,56 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual(fetch.call_count, 2)
         self.sources.assert_not_called()
 
+    def test_article_score_uses_team_order_with_regional_labels_and_separate_event_context(self):
+        official = SOURCE.model_copy(update={"excerpt": "Worlds 2026 Final Trailer",
+                                            "passages": ["GEN\n1\n3\nBLG\nWorlds • Finals\nBo5"]})
+        for score, outcome in (("3:1", "supported"), ("3:0", "contradicted")):
+            with self.subTest(score=score):
+                quote = f"中国 LPL 赛区 BLG 战队以 {score} 击败韩国 LCK 赛区 GEN 战队"
+                self.batches[0][0].text = ("背景：《英雄联盟》2026 全球总决赛冠亚军决赛正式落下帷幕，"
+                                          f"{quote}，夺得 S16 全球总决赛冠军。")
+                model_claim = claim(quote=quote, statement=f"BLG 战队以 {score} 击败 GEN 战队")
+                self.complete.return_value = {"claims": [model_claim]}
+                with patch.object(fact_check, "fetch_reference", return_value=official):
+                    checks, limited = self.run_check()
+                self.assertEqual([item.verdict for item in checks], [outcome])
+                self.assertFalse(limited)
+        self.sources.assert_not_called()
+
+    def test_article_score_does_not_use_another_fact_or_a_hypothetical_score(self):
+        score_line = "《英雄联盟》2026 全球总决赛冠亚军决赛落幕，BLG 战队以 3:1 击败 GEN 战队，夺得冠军。"
+        score_quote = "BLG 战队以 3:1 击败 GEN 战队"
+        for text, quote, statement in ((score_line, "夺得冠军", "BLG夺得冠军"),
+                                       ("网传" + score_line, score_quote, "BLG以3:1击败GEN"),
+                                       (score_line.replace("，夺得冠军", "的说法是假的"), score_quote, "BLG以3:1击败GEN"),
+                                       (score_line, score_quote, "BLG在2025年英雄联盟全球总决赛决赛以3:1击败GEN")):
+            with self.subTest(text=text, statement=statement):
+                self.batches[0][0].text = text
+                self.complete.side_effect = [{"claims": [claim(quote=quote, statement=statement)]},
+                                             verdict(verdict="unverified", evidenceId=None, evidenceQuote=None)]
+                with patch.object(fact_check, "fetch_reference", return_value=None) as fetch:
+                    checks, _ = self.run_check()
+                if text != score_line:
+                    fetch.assert_not_called()
+                self.assertEqual([item.verdict for item in checks], ["unverified"])
+
+    def test_grounded_scores_are_retained_when_extraction_times_out(self):
+        self.batches = [[Segment(id="one", text="《英雄联盟》2026 全球总决赛冠亚军决赛结束，BLG以3:1击败GEN。"),
+                         Segment(id="two", text="BLG在2026年英雄联盟全球总决赛决赛以3:1击败GEN。"),
+                         Segment(id="wrong", text="《英雄联盟》2026 全球总决赛冠亚军决赛结束，BLG以3:0击败GEN。")]]
+        official = SOURCE.model_copy(update={"excerpt": "Worlds 2026 Final Trailer",
+                                            "passages": ["GEN\n1\n3\nBLG\nWorlds • Finals\nBo5"]})
+        self.complete.side_effect = TimeoutError()
+        with patch.object(fact_check, "fetch_reference", return_value=official) as fetch:
+            with self.assertLogs("backend.fact_check", level="WARNING"):
+                checks, limited = self.run_check()
+        self.assertTrue(limited)
+        fetch.assert_called_once()
+        self.assertEqual([item.verdict for item in checks], ["supported", "contradicted"])
+        self.assertEqual([part.segmentId for part in checks[0].occurrences], ["one", "two"])
+        self.assertEqual([part.segmentId for part in checks[1].occurrences], ["wrong"])
+        self.sources.assert_not_called()
+
     def test_fetched_quote_is_required_and_conflicts_remain_unverified(self):
         for change in ({"evidenceQuote": "GEN 0 - 3 BLG"}, {"sourcesAgree": False},
                        {"sourceMatchesSubject": False}, {"evidenceId": "unknown"}):
@@ -149,6 +200,85 @@ class FactCheckTests(unittest.TestCase):
         self.complete.assert_not_called()
         self.complete.side_effect = HTTPException(502, "temporary")
         self.assertEqual(self.run_check(), ([], True))
+
+    def test_extraction_timeout_retries_once_and_retains_source_checked_result(self):
+        self.complete.side_effect = [TimeoutError(), {"claims": [claim()]}, verdict()]
+        with self.assertLogs("backend.fact_check", level="WARNING") as logged:
+            checks, limited = self.run_check()
+        self.assertEqual([item.verdict for item in checks], ["contradicted"])
+        self.assertFalse(limited)
+        self.assertIn("timed out", logged.output[0])
+        self.assertEqual([call.kwargs["timeout"] for call in self.complete.call_args_list[:2]], [15, 25])
+        self.assertEqual([call.args[4]["maxClaims"] for call in self.complete.call_args_list[:2]], [12, 4])
+
+    def test_extraction_retry_still_times_out_and_reports_incomplete_coverage(self):
+        self.complete.side_effect = TimeoutError()
+        with self.assertLogs("backend.fact_check", level="WARNING"):
+            self.assertEqual(self.run_check(), ([], True))
+        self.assertEqual(self.complete.call_count, 2)
+        self.sources.assert_not_called()
+
+    def test_later_batches_leave_time_to_verify_claims_after_a_retry(self):
+        self.batches.extend([[Segment(id="two", text="第二段")], [Segment(id="three", text="第三段")]])
+        clock = [0]
+
+        def complete(_base, _key, _model, prompt, _payload, *, timeout):
+            if prompt != fact_check.EXTRACT_PROMPT:
+                return verdict()
+            clock[0] += timeout
+            if clock[0] == 15:
+                raise TimeoutError()
+            if clock[0] == 40:
+                return {"claims": [claim()]}
+            return {"claims": []}
+
+        self.complete.side_effect = complete
+        with patch.object(fact_check, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertLogs("backend.fact_check", level="WARNING"):
+                checks, limited = self.run_check()
+        self.assertEqual([call.kwargs["timeout"] for call in self.complete.call_args_list[:3]], [15, 25, 10])
+        self.assertEqual([item.verdict for item in checks], ["contradicted"])
+        self.assertTrue(limited)
+        self.sources.assert_called_once()
+
+    def test_slow_official_score_download_does_not_block_other_claim_sources(self):
+        self.batches = [[Segment(id="score", text="《英雄联盟》2026 全球总决赛冠亚军决赛结束，\n"
+                                                    "BLG以3:1击败GEN。")],
+                        [Segment(id="news", text="公开说法一。公开说法二。公开说法三。公开说法四。")]]
+        entered = Event()
+        lookup_deadlines = []
+        clock = [0]
+        candidates = [claim("news", quote, subject=quote, statement=quote, query=quote)
+                      for quote in ("公开说法一", "公开说法二", "公开说法三", "公开说法四")]
+
+        def complete(_base, _key, _model, prompt, payload, *, timeout):
+            if prompt == fact_check.EXTRACT_PROMPT:
+                if payload["segments"][0]["id"] == "score":
+                    clock[0] = 35
+                    return {"claims": []}
+                clock[0] += timeout
+                return {"claims": candidates}
+            return verdict(verdict="supported")
+
+        def download(*_args, **_kwargs):
+            self.assertTrue(entered.wait(3))
+            clock[0] = 66
+            return None
+
+        def lookup(*_args, deadline, **_kwargs):
+            lookup_deadlines.append(deadline)
+            entered.set()
+            return [SOURCE]
+
+        self.complete.side_effect = complete
+        self.sources.side_effect = lookup
+        with patch.object(fact_check, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(fact_check, "fetch_reference", side_effect=download):
+            with self.assertLogs("backend.fact_check", level="WARNING"):
+                checks, limited = self.run_check()
+        self.assertFalse(limited)
+        self.assertEqual(lookup_deadlines, [85] * 4)
+        self.assertEqual([item.verdict for item in checks], ["supported"] * 4)
 
     def test_same_version_issue_is_replaced_only_after_independent_source_verification(self):
         old = Finding(segmentId="body", quote="df.append(new_row)", summary="DataFrame.append已移除",

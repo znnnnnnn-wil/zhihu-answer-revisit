@@ -1,13 +1,16 @@
 """Read bounded excerpts from explicitly trusted HTTPS sources."""
 
+from gzip import GzipFile
 from html.parser import HTMLParser
 from http.client import HTTPException, HTTPSConnection
+from io import BytesIO
 from ipaddress import ip_address
 import re
 import socket
 import ssl
 from time import monotonic
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from zlib import error as ZlibError
 
 from .evidence import Evidence, trusted_hosts
 from .grounding import EvidenceRecord, make_record
@@ -265,16 +268,28 @@ def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hin
     return "\n\n".join(chunks), passages
 
 
+def _read_bounded(response, max_bytes: int, deadline: float) -> bytes | None:
+    data = bytearray()
+    while len(data) <= max_bytes and monotonic() < deadline:
+        chunk = response.read1(min(65536, max_bytes + 1 - len(data)))
+        if not chunk:
+            return bytes(data)
+        data.extend(chunk)
+    return None
+
+
 def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] | None = None,
                     deadline: float | None = None, max_bytes: int = MAX_BYTES,
-                    context_blocks: int = 0) -> EvidenceRecord | None:
+                    context_blocks: int = 0, allow_gzip: bool = False,
+                    network_timeout: int = TIMEOUT) -> EvidenceRecord | None:
     """Return downloaded text or None. TIMEOUT is a soft network budget:
 
     System DNS resolution cannot be interrupted; socket operations also have timeouts.
     """
     url = str(item.url)
     max_bytes = min(max_bytes, 4_000_000)
-    deadline = min(deadline, monotonic() + TIMEOUT) if deadline is not None else monotonic() + TIMEOUT
+    network_deadline = monotonic() + network_timeout
+    deadline = min(deadline, network_deadline) if deadline is not None else network_deadline
     connection = None
     try:
         for _ in range(4):
@@ -286,7 +301,7 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
             parts = urlsplit(url)
             path = urlunsplit(("", "", parts.path or "/", parts.query, ""))
             connection.request("GET", path, headers={
-                "User-Agent": "ZhihuAnswerRevisit/0.1", "Accept-Encoding": "identity",
+                "User-Agent": "ZhihuAnswerRevisit/0.1", "Accept-Encoding": "gzip" if allow_gzip else "identity",
                 "Accept": "text/html,application/xhtml+xml,text/plain",
             })
             response = connection.getresponse()
@@ -299,10 +314,16 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
                 url = urljoin(url, location)
                 continue
             mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+            encoding = response.getheader("Content-Encoding", "identity").strip().lower()
             if (response.status != 200 or mime not in {"text/html", "application/xhtml+xml", "text/plain"}
-                    or response.getheader("Content-Encoding", "identity").lower() != "identity"):
+                    or (encoding != "identity" and not (allow_gzip and encoding == "gzip"))):
                 return None
-            raw = response.read(max_bytes + 1)
+            raw = _read_bounded(response, max_bytes, deadline) if allow_gzip else response.read(max_bytes + 1)
+            if raw is None:
+                return None
+            if encoding == "gzip":
+                with GzipFile(fileobj=BytesIO(raw)) as stream:
+                    raw = stream.read(max_bytes + 1)
             if len(raw) > max_bytes or monotonic() > deadline:
                 return None
             charset = response.headers.get_content_charset() or "utf-8"
@@ -319,7 +340,7 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
             return make_record(Evidence(url=url, excerpt=excerpt), "fetched",
                                passages=passages, links=links) if excerpt else None
         return None
-    except (OSError, ValueError, LookupError, HTTPException):
+    except (OSError, ValueError, LookupError, HTTPException, EOFError, ZlibError):
         return None
     finally:
         if connection is not None:
