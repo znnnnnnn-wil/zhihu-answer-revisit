@@ -51,6 +51,28 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual(checks[0].evidenceQuote, SOURCE.excerpt)
         self.assertEqual(self.sources.call_args.args[0], claim()["query"])
 
+    def test_code_assignment_cannot_add_an_unstated_inplace_or_deprecation_claim(self):
+        self.batches = [[Segment(id="body", text="df = df.append(new_rows, ignore_index=True)")]]
+        unsupported = [
+            claim(quote=self.batches[0][0].text, statement="append默认原地修改原始DataFrame",
+                  directlySupportedByOriginal=False),
+            claim(quote=self.batches[0][0].text, statement="append自1.4起弃用", property="弃用版本",
+                  directlySupportedByOriginal=False),
+        ]
+        self.complete.return_value = {"claims": unsupported}
+        checks, limited = self.run_check()
+        self.assertEqual((checks, limited), ([], False))
+        self.sources.assert_not_called()
+
+    def test_source_cannot_turn_an_unstated_code_behavior_into_an_author_claim(self):
+        quote = "df = df.append(new_rows, ignore_index=True)"
+        self.batches = [[Segment(id="body", text=quote)]]
+        candidate = claim(quote=quote, statement="append默认原地修改原始DataFrame")
+        self.complete.side_effect = [{"claims": [candidate]}, verdict(directlySupportedByOriginal=False)]
+        checks, limited = self.run_check()
+        self.assertEqual((checks, limited), ([], False))
+        self.sources.assert_called_once()
+
     def test_supported_claim_uses_same_original_location(self):
         self.batches[0][0].text = "BLG以3:1击败GEN"
         self.complete.side_effect = [{"claims": [claim(value="BLG 3:1 GEN", quote="BLG以3:1击败GEN",
@@ -140,6 +162,25 @@ class FactCheckTests(unittest.TestCase):
         self.assertEqual([part.segmentId for part in checks[0].occurrences], ["one", "two"])
         self.assertEqual([part.segmentId for part in checks[1].occurrences], ["wrong"])
         self.sources.assert_not_called()
+
+    def test_verified_score_suppresses_conflicting_duplicate_but_preserves_history_claim(self):
+        body = ("背景：《英雄联盟》2026 全球总决赛冠亚军决赛正式落下帷幕，\n"
+                "中国 LPL 赛区 BLG 战队以 3:1 击败韩国 LCK 赛区 GEN 战队，夺得 S16 全球总决赛冠军。")
+        heading = "1、S16 总决赛 BLG 3:1 击败 GEN，如何评价这场比赛？"
+        self.batches = [[Segment(id="head", text=heading), Segment(id="body", text=body)]]
+        duplicate = claim(statement="BLG 以 3:1 击败 GEN 夺得《英雄联盟》S16 全球总决赛冠军",
+                          occurrences=[{"segmentId": "head", "quote": heading}, {"segmentId": "body", "quote": body}])
+        history = claim(statement="BLG 以 3:1 击败 GEN 并夺得队史首冠", subject="history", quote=body)
+        official = SOURCE.model_copy(update={"excerpt": "Worlds 2026", "passages": ["GEN\n1\n3\nBLG\nWorlds • Finals\nBo5"]})
+        self.complete.side_effect = lambda _base, _key, _model, prompt, payload, **_options: (
+            {"claims": [duplicate, history]} if prompt == fact_check.EXTRACT_PROMPT else
+            verdict(verdict="unverified", evidenceId=None, evidenceQuote=None)
+            if payload["statement"] == history["statement"] else verdict())
+        with patch.object(fact_check, "fetch_reference", return_value=official):
+            checks, _ = self.run_check()
+        self.assertEqual([item.verdict for item in checks], ["supported", "unverified"])
+        self.assertEqual(checks[-1].statement, history["statement"])
+        self.assertEqual([part.segmentId for part in checks[0].occurrences], ["body", "head"])
 
     def test_fetched_quote_is_required_and_conflicts_remain_unverified(self):
         for change in ({"evidenceQuote": "GEN 0 - 3 BLG"}, {"sourcesAgree": False},
@@ -279,6 +320,72 @@ class FactCheckTests(unittest.TestCase):
         self.assertFalse(limited)
         self.assertEqual(lookup_deadlines, [85] * 4)
         self.assertEqual([item.verdict for item in checks], ["supported"] * 4)
+
+    def test_lookup_begins_before_next_batch_and_keeps_later_occurrences(self):
+        self.batches.append([Segment(id="two", text="BLG以3:0击败GEN")])
+        started = Event()
+        extraction = [0]
+
+        def complete(_base, _key, _model, prompt, _payload, **_options):
+            if prompt != fact_check.EXTRACT_PROMPT:
+                return verdict()
+            extraction[0] += 1
+            if extraction[0] == 2:
+                self.assertTrue(started.wait(2))
+                return {"claims": [claim("two")]}
+            return {"claims": [claim()]}
+
+        def lookup(*_args, **_kwargs):
+            started.set()
+            return [SOURCE]
+
+        self.complete.side_effect = complete
+        self.sources.side_effect = lookup
+        checks, limited = self.run_check()
+        self.assertFalse(limited)
+        self.sources.assert_called_once()
+        self.assertEqual([part.segmentId for part in checks[0].occurrences], ["body", "two"])
+
+    def test_fast_later_source_is_reviewed_first_but_results_keep_original_order(self):
+        self.batches = [[Segment(id="first", text="第一条公开说法"), Segment(id="second", text="第二条公开说法")]]
+        fast_reviewed = Event()
+        candidates = [claim("first", "第一条公开说法", query="slow", subject="first"),
+                      claim("second", "第二条公开说法", query="fast", subject="second")]
+
+        def complete(_base, _key, _model, prompt, payload, **_options):
+            if prompt == fact_check.EXTRACT_PROMPT:
+                return {"claims": candidates}
+            if payload["occurrences"][0]["segmentId"] == "second":
+                fast_reviewed.set()
+            return verdict(verdict="supported")
+
+        def lookup(query, *_args, **_kwargs):
+            if query == "slow":
+                self.assertTrue(fast_reviewed.wait(2))
+            return [SOURCE]
+
+        self.complete.side_effect = complete
+        self.sources.side_effect = lookup
+        checks, limited = self.run_check()
+        self.assertTrue(fast_reviewed.is_set())
+        self.assertFalse(limited)
+        self.assertEqual([item.occurrences[0].segmentId for item in checks], ["first", "second"])
+
+    def test_version_route_missing_invalid_or_failed_keeps_every_segment(self):
+        for response in ({"claims": []}, {"claims": [], "versionSegmentIds": "body"},
+                         {"claims": [], "versionSegmentIds": ["missing"]}, HTTPException(502, "temporary")):
+            with self.subTest(response=response):
+                self.complete.side_effect = [response] if isinstance(response, Exception) else None
+                self.complete.return_value = response
+                selected = []
+                with self.assertLogs("backend.fact_check", level="WARNING") if isinstance(response, Exception) else ExitStack():
+                    fact_check.check_facts(self.batches, title="", resolve_version_findings=lambda ids: selected.append(ids) or [])
+                self.assertEqual(selected, [{"body"}])
+        self.complete.side_effect = None
+        self.complete.return_value = {"claims": [], "versionSegmentIds": []}
+        selected = []
+        fact_check.check_facts(self.batches, title="", resolve_version_findings=lambda ids: selected.append(ids) or [])
+        self.assertEqual(selected, [set()])
 
     def test_same_version_issue_is_replaced_only_after_independent_source_verification(self):
         old = Finding(segmentId="body", quote="df.append(new_row)", summary="DataFrame.append已移除",
