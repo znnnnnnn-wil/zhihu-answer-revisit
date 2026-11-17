@@ -238,15 +238,19 @@ export default defineContentScript({
       }
       if (message.type === 'locate-finding') {
         const state = checks.state();
+        const matchesOriginal = (item: { segmentId: string; quote: string }) =>
+          item.segmentId === message.segmentId && item.quote === message.quote;
         const factLocation = state?.factChecks?.some(item => item.occurrences.some(
-          occurrence => occurrence.segmentId === message.segmentId && occurrence.quote === message.quote));
+          matchesOriginal));
+        const unverifiedVersionLocation = state?.phase === 'completed'
+          && state.unverifiedVersionFindings?.some(matchesOriginal);
+        const exactLocation = !!(factLocation || unverifiedVersionLocation);
         const current = message.url === location.href && message.serviceUrl === serviceUrl
           && !!state && state.id === message.checkId
-          && (state.findings.some(finding => finding.segmentId === message.segmentId && finding.quote === message.quote)
-            || factLocation)
-          && (!factLocation || checkTargets.has(message.segmentId));
+          && (state.findings.some(matchesOriginal) || exactLocation)
+          && (!exactLocation || checkTargets.has(message.segmentId));
         respond({ located: current && locateCorrection({ sourceUrl: message.url, quote: message.quote },
-          checkTargets.get(message.segmentId), !!factLocation) });
+          checkTargets.get(message.segmentId), exactLocation) });
       }
       if (message.type === 'refresh-corrections') {
         void refresh().then(() => respond({ refreshed: true }));

@@ -25,10 +25,6 @@ class VersionReview:
     pending: list[Finding] = field(default_factory=list)
     message: str | None = None
 
-    def __iter__(self):
-        yield self.groups
-        yield self.message
-
 
 class ArticleWorkflow:
     def __init__(self, active, *, title="", target_environment=""):

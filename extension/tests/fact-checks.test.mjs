@@ -51,6 +51,19 @@ test('核查进行中和失败时不展示中间事实结果，切换服务清�
   assert.equal(panel.factChecks.value.length, 0);
 });
 
+test('事实卡保留各条引文，同时兼容旧的单条引文', async () => {
+  const h = harness();
+  const quotes = ['决赛对阵：GEN 对 BLG', '系列赛结果：GEN 1 3 BLG'];
+  setupState(h, { id: 'task', phase: 'completed', findings: [], factChecks: [
+    { ...fact, evidenceQuote: quotes[0], evidenceQuotes: quotes },
+    { ...fact, id: 'F2', verdict: 'supported' },
+  ] });
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  const [problem, supported] = panel.factSections.value;
+  assert.deepEqual(Array.from(panel.factEvidenceQuotes(problem.items[0])), quotes);
+  assert.deepEqual(Array.from(panel.factEvidenceQuotes(supported.items[0])), [fact.evidenceQuote]);
+});
+
 test('没有可核查事实和未完成核查显示不同结果', async () => {
   const h = harness();
   let state = { id: 'task', phase: 'completed', findings: [], factChecks: [], factCoverageLimited: false };

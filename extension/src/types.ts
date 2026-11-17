@@ -42,6 +42,7 @@ export interface FactCheck {
   occurrences: FactOccurrence[];
   evidenceUrl?: string | null;
   evidenceQuote?: string | null;
+  evidenceQuotes?: string[] | null;
 }
 
 export interface AnalysisResult {
@@ -110,6 +111,7 @@ export interface CheckInput extends AnalysisRequest {
 
 export interface CheckState extends AnalysisResult {
   id: string;
+  unverifiedVersionFindings?: Finding[];
   reviewMessage?: string | null;
   insufficientEvidence?: boolean;
   factChecks?: FactCheck[] | null;

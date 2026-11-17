@@ -11,8 +11,9 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import checks, llm, workflow
-from backend.main import create_app
 from backend.analysis import AnalysisResponse, Finding, analyze_segments
+from backend.grounding import EvidenceRecord, make_record
+from backend.main import create_app
 
 
 def payload(count=1, text="print(1)", **changes):
@@ -33,8 +34,8 @@ class CheckTests(unittest.TestCase):
             "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture", "ZHIHU_LLM_MODEL": "fixture"}))
         self.classify = stack.enter_context(patch.object(llm, "complete_json", return_value={"isTutorial": True}))
         self.analyze = stack.enter_context(patch.object(workflow, "analyze_segments", return_value=AnalysisResponse(message="覆盖说明")))
-        researcher = stack.enter_context(patch.object(workflow, "ResearchAgent"))
-        researcher.return_value.collect.side_effect = lambda _segments, seeds, **_context: seeds
+        self.research = stack.enter_context(patch.object(workflow, "ResearchAgent")).return_value
+        self.research.collect.side_effect = lambda _segments, seeds, **_context: seeds
         self.directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.app = create_app(Path(self.directory) / "checks.sqlite3")
         self.client = stack.enter_context(TestClient(self.app))
@@ -57,14 +58,105 @@ class CheckTests(unittest.TestCase):
                 self.analyze.assert_not_called()
 
     def test_manual_bypasses_classifier_and_retains_coverage(self):
-        self.analyze.return_value = AnalysisResponse(findings=[finding("0")], message="覆盖说明")
-        state = self.start(payload(automatic=False, omittedCharacters=42))
+        candidate = Finding(segmentId="0", quote="from collections import Iterable", summary="旧导入路径已移除",
+                            affectedVersions="Python 3.10+", suggestion="从 collections.abc 导入 Iterable",
+                            evidenceUrl="https://docs.python.org/3.10/whatsnew/3.10.html#removed")
+        record = EvidenceRecord(id="python310", url=candidate.evidenceUrl,
+                                excerpt="Removed deprecated aliases to Collections Abstract Base Classes from the collections module. Iterable is available as collections.abc.Iterable.",
+                                origin="fetched")
+        self.research.collect.side_effect = None
+        self.research.collect.return_value = [record]
+        self.analyze.return_value = AnalysisResponse(findings=[candidate], message="覆盖说明")
+        self.classify.return_value = {"verdicts": [
+            {"findingId": candidate.id, "verdict": "confirmed", "fragmentIds": [1],
+             "actual": "collections.Iterable", "expected": "collections.abc.Iterable"},
+        ]}
+        data = payload(text=candidate.quote, automatic=False, omittedCharacters=42)
+        state = self.start(data)
         self.assertEqual((state["phase"], state["checked"], state["total"]), ("completed", 1, 1))
         self.assertEqual(len(state["findings"]), 1)
         self.assertIn("覆盖说明", state["message"])
         self.assertIn("42", state["message"])
-        self.classify.assert_not_called()
-        self.assertNotEqual(state["id"], self.start(payload(automatic=False))["id"])
+        self.classify.assert_called_once()
+        self.assertIn("findings", self.classify.call_args.args[4])
+        self.assertNotEqual(state["id"], self.start(data)["id"])
+
+    def test_review_keeps_only_the_incorrect_map_example(self):
+        origin = "https://docs.python.org/3/whatsnew/3.0.html"
+        quotes = {
+            "block-18": ">>> map(add,numbers)\n[1, 2, 3, 4, 5]",
+            "block-23": "将所有的结果返回一个 map 对象，这个对象是个迭代器。",
+            "block-25": ">>> list(map(lambda x,y: x + y,list1,list2))\n[6, 8, 10, 12]",
+            "block-31": ">>> list(filter(lambda x: x > 0,numbers))\n[1, 2, 3]",
+        }
+        candidates = [Finding(segmentId=key, quote=quote, summary="需要核对 Python 3 返回值",
+                              affectedVersions="Python 3", suggestion="使用 list() 转换", evidenceUrl=origin)
+                      for key, quote in quotes.items()]
+        self.research.collect.side_effect = None
+        self.research.collect.return_value = [
+            EvidenceRecord(id="python3", url=origin, excerpt="map() and filter() return iterators.", origin="fetched"),
+        ]
+        self.analyze.side_effect = analyze_segments
+
+        def model(_base, _key, _name, _prompt, request, **_options):
+            if "findings" not in request:
+                return {"findings": [item.model_dump(mode="json") for item in candidates]}
+            self.assertEqual([item["id"] for item in request["findings"]], ["F1", "F2", "F3", "F4"])
+            self.assertEqual(request["evidence"][0]["fragments"][0]["text"], "map() and filter() return iterators.")
+            verdicts = [
+                {"findingId": "F1", "verdict": "confirmed", "fragmentIds": [1],
+                 "actual": "list", "expected": "iterator"},
+                *[{"findingId": alias, "verdict": "dismissed", "fragmentIds": []} for alias in ("F2", "F3", "F4")],
+            ]
+            if false_confirm:
+                verdicts[1].update(verdict="confirmed", fragmentIds=[1], actual="ＩＴＥＲＡＴＯＲ", expected="iterator")
+            return {"verdicts": verdicts}
+
+        self.classify.side_effect = model
+        data = payload(sourceUrl="https://zhuanlan.zhihu.com/p/42913527", automatic=False,
+                       segments=[{"id": key, "text": quote} for key, quote in quotes.items()])
+        for false_confirm in (False, True):
+            with self.subTest(false_confirm=false_confirm):
+                self.classify.reset_mock()
+                state = self.start(data)
+                self.assertEqual(state["phase"], "completed")
+                self.assertEqual([item["segmentId"] for item in state["findings"]], ["block-18"])
+                self.assertEqual([item["quote"] for item in state["findings"]], [quotes["block-18"]])
+                self.assertEqual((state["groups"], state["unverifiedVersionFindings"]), ([], []))
+                self.assertEqual(self.classify.call_count, 2)
+
+    def test_return_type_evidence_cannot_confirm_a_performance_claim(self):
+        candidate = Finding(
+            segmentId="0", quote="这些函数在 Python3 中也优化了它们的性能。",
+            summary="运行速度没有提升", affectedVersions="Python 3",
+            suggestion="删除性能提升的说法", evidenceUrl="https://docs.python.org/3/whatsnew/3.0.html",
+        )
+        record = EvidenceRecord(id="python3", url=candidate.evidenceUrl,
+                                excerpt="map() and filter() return iterators.", origin="fetched")
+        self.research.collect.side_effect = None
+        self.research.collect.return_value = [record]
+        self.analyze.return_value = AnalysisResponse(findings=[candidate])
+        self.classify.return_value = {"verdicts": [{
+            "findingId": "F1", "verdict": "confirmed", "fragmentIds": [1],
+            "actual": "speed improvement", "expected": "no speed improvement",
+        }]}
+        state = self.start(payload(text=candidate.quote, automatic=False))
+        self.assertEqual(state["phase"], "completed")
+        self.assertEqual((state["findings"], state["groups"]), ([], []))
+        self.assertEqual([item["id"] for item in state["unverifiedVersionFindings"]], [candidate.id])
+
+    def test_timeout_keeps_candidates_out_of_confirmed_findings(self):
+        candidate = finding("0")
+        record = EvidenceRecord(id="fixture", url=candidate.evidenceUrl, excerpt="Official migration guidance.", origin="fetched")
+        self.research.collect.side_effect = None
+        self.research.collect.return_value = [record]
+        self.analyze.return_value = AnalysisResponse(findings=[candidate])
+        self.classify.side_effect = TimeoutError("fixture model read timeout")
+        state = self.start(payload(automatic=False))
+        self.assertEqual(state["phase"], "completed")
+        self.assertEqual((state["findings"], state["groups"]), ([], []))
+        self.assertEqual([item["id"] for item in state["unverifiedVersionFindings"]], [candidate.id])
+        self.assertTrue(state["reviewMessage"])
 
     def test_automatic_reuses_query_variants_but_not_changed_content(self):
         first = self.start(payload())
@@ -113,8 +205,16 @@ class CheckTests(unittest.TestCase):
         data["segments"][0]["text"] = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})"
         data["segments"][-1]["text"] = "df = df.append(other)"
         self.analyze.side_effect = analyze_segments
+        self.research.collect.side_effect = lambda _segments, seeds, **_context: [
+            make_record(item, "fetched") for item in seeds
+        ]
 
         def model(_base, _key, _name, _prompt, request, **_options):
+            if "findings" in request:
+                return {"verdicts": [{"findingId": request["findings"][0]["id"],
+                                      "verdict": "confirmed", "fragmentIds": [1],
+                                      "actual": "Pandas supports DataFrame.append()",
+                                      "expected": "Pandas 2.0 removed the deprecated Series.append() and DataFrame.append() methods"}]}
             self.assertEqual([part["id"] for part in request["segments"]], ["24"])
             self.assertIn("df = pd.DataFrame", request["articleContext"])
             evidence = request["evidence"][0]
@@ -129,7 +229,7 @@ class CheckTests(unittest.TestCase):
             state = self.start(data)
         self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
         self.assertEqual([row["segmentId"] for row in state["findings"]], ["24"])
-        self.classify.assert_called_once()
+        self.assertEqual(self.classify.call_count, 2)
 
     def test_pandas_references_do_not_hide_later_pydantic_context(self):
         data = payload(count=25, text="A paragraph between code samples.", automatic=False)
@@ -139,8 +239,19 @@ class CheckTests(unittest.TestCase):
         quote = "class AppSettings(BaseSettings): pass"
         data["segments"][24]["text"] = quote
         self.analyze.side_effect = analyze_segments
+        self.research.collect.side_effect = lambda _segments, seeds, **_context: [
+            make_record(item, "fetched") for item in seeds
+        ]
 
         def model(_base, _key, _name, _prompt, request, **_options):
+            if "findings" in request:
+                finding_id = request["findings"][0]["id"]
+                source_url = request["findings"][0]["evidenceUrl"]
+                source = next(item for item in request["evidence"] if item["url"] == source_url)
+                return {"verdicts": [{"findingId": finding_id, "verdict": "confirmed",
+                                      "fragmentIds": [source["fragments"][0]["id"]],
+                                      "actual": "from pydantic import BaseSettings",
+                                      "expected": "from pydantic_settings"}]}
             if len(request["segments"]) > 1:
                 return {"findings": []}
             self.assertIn("from pydantic import BaseSettings", request["articleContext"])
@@ -183,7 +294,7 @@ class CheckTests(unittest.TestCase):
                 release.set()
         self.analyze.assert_not_called()
 
-    def test_stop_preserves_finished_batch_and_discards_late_result(self):
+    def test_poll_and_stop_do_not_publish_unreviewed_batches(self):
         entered, release = Event(), Event()
         def analyze(request, **_context):
             if request.segments[0].id == "0":
@@ -196,8 +307,12 @@ class CheckTests(unittest.TestCase):
             try:
                 state = self.start(payload(49, automatic=False))
                 self.assertTrue(entered.wait(2))
+                running = self.client.get("/api/checks/" + state["id"]).json()
+                self.assertEqual((running["phase"], running["checked"]), ("checking", 24))
+                self.assertEqual((running["findings"], running["unverifiedVersionFindings"]), ([], []))
                 stopped = self.client.delete("/api/checks/" + state["id"]).json()
                 self.assertEqual((stopped["phase"], stopped["checked"]), ("stopped", 24))
+                self.assertEqual((stopped["findings"], stopped["unverifiedVersionFindings"]), ([], []))
             finally:
                 release.set()
         final = self.client.get("/api/checks/" + state["id"]).json()
