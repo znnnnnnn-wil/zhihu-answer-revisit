@@ -231,42 +231,74 @@ class CheckManager:
             workflow = ArticleWorkflow(lambda: self._update(identity), title=request.title)
             findings, seen, notes, checked = [], set(), [], 0
             insufficient_evidence = False
-            for batch in batches:
-                if not self._update(identity, phase="checking", message=f"正在检查第 {checked + 1}–{checked + len(batch)} 段，共 {len(request.segments)} 段…"):
-                    return
-                result = workflow.analyze(AnalysisRequest(**context, segments=batch), library_context=library_context)
-                insufficient_evidence = insufficient_evidence or result.insufficientEvidence
-                if result.message and result.message not in notes:
-                    notes.append(result.message)
-                for finding in result.findings:
-                    key = finding.id
-                    if key not in seen:
-                        seen.add(key)
-                        findings.append(finding)
-                checked += len(batch)
-                if not self._update(identity, checked=checked, findings=list(findings)):
-                    return
-            if not self._update(identity, message="正在复核依据并整理重复提醒…"):
-                return
-            groups, review_message = workflow.finish(findings, request.segments)
+            all_segment_ids = {segment.id for segment in request.segments}
+            version_scan_started = False
+
+            def resolve_version_findings(segment_ids: set[str]) -> list[Finding]:
+                nonlocal checked, insufficient_evidence, version_scan_started
+                version_scan_started = True
+                if request.errorReport or request.targetEnvironment or request.evidence:
+                    segment_ids = all_segment_ids
+                for original in batches:
+                    batch = [segment for segment in original if segment.id in segment_ids]
+                    if not batch:
+                        continue
+                    message = ("正在核查原文中的版本变化…" if request.checkFacts else
+                               f"正在检查第 {checked + 1}–{checked + len(batch)} 段，共 {len(request.segments)} 段…")
+                    if not self._update(identity, phase="checking", message=message):
+                        return findings
+                    try:
+                        result = workflow.analyze(AnalysisRequest(**context, segments=batch), library_context=library_context)
+                    except HTTPException:
+                        if not request.checkFacts:
+                            raise
+                        insufficient_evidence = True
+                        note = "部分段落的版本变化核查未完成。"
+                        if note not in notes:
+                            notes.append(note)
+                        checked += len(batch)
+                        continue
+                    insufficient_evidence = insufficient_evidence or result.insufficientEvidence
+                    if result.message and result.message not in notes:
+                        notes.append(result.message)
+                    for finding in result.findings:
+                        if finding.id not in seen:
+                            seen.add(finding.id)
+                            findings.append(finding)
+                    checked += len(batch)
+                    if not self._update(identity, checked=checked, findings=list(findings)):
+                        return findings
+                if request.checkFacts:
+                    self._update(identity, message="正在复核查到的来源…")
+                return findings
+
             fact_checks, fact_coverage_limited = None, False
             if request.checkFacts:
-                if not self._update(identity, message="正在核查原文中的公开事实…"):
+                if not self._update(identity, message="正在提取可核查的事实和版本线索…"):
                     return
                 title_segment = [Segment(id=TITLE_SEGMENT_ID, text=request.title)] if request.title.strip() else []
                 fact_batches = list(_batches(title_segment + request.segments))
                 try:
                     fact_checks, fact_coverage_limited = check_facts(
                         fact_batches, title=request.title, active=lambda: self._update(identity),
-                        known_findings=findings)
+                        resolve_version_findings=resolve_version_findings)
                 except HTTPException:
                     fact_checks, fact_coverage_limited = [], True
+                    if not version_scan_started:
+                        resolve_version_findings(all_segment_ids)
+                checked = len(request.segments)
+            else:
+                resolve_version_findings(all_segment_ids)
+            if not self._update(identity, message="正在复核依据并整理重复提醒…"):
+                return
+            groups, review_message = workflow.finish(findings, request.segments)
+            if fact_checks:
                 replaced = {item for fact in fact_checks for item in fact.replacesFindingIds}
                 findings = [finding for finding in findings if finding.id not in replaced]
                 groups = [group for group in groups if not replaced.intersection(group.findingIds)]
             omitted = f"另有 {request.omittedCharacters} 字符超出文章上限，尚未检查。" if request.omittedCharacters else ""
             message = f"已检查 {checked} 段，找到 {len(findings)} 处有依据的版本提示。{omitted} " + " ".join(notes)
-            self._update(identity, phase="completed", message=message.strip(), groups=groups,
+            self._update(identity, phase="completed", message=message.strip(), checked=checked, groups=groups,
                          reviewMessage=review_message, insufficientEvidence=insufficient_evidence,
                          findings=findings, factChecks=fact_checks, factCoverageLimited=fact_coverage_limited)
         except HTTPException as error:

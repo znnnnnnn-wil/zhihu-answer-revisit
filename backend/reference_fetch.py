@@ -32,10 +32,12 @@ class _Connection(HTTPSConnection):
     def __init__(self, host: str, address: str, timeout: float):
         super().__init__(host, 443, timeout=timeout, context=ssl.create_default_context())
         self.address = address
+        self.deadline = monotonic() + timeout
 
     def connect(self):
-        raw = socket.create_connection((self.address, 443), self.timeout)
+        raw = socket.create_connection((self.address, 443), _remaining_timeout(self.deadline))
         try:
+            raw.settimeout(_remaining_timeout(self.deadline))
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
         except Exception:
             raw.close()
@@ -268,9 +270,17 @@ def _excerpt(text: str, html: bool, fragment: str, source_hint: str, article_hin
     return "\n\n".join(chunks), passages
 
 
-def _read_bounded(response, max_bytes: int, deadline: float) -> bytes | None:
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Reference download budget expired")
+    return remaining
+
+
+def _read_bounded(response, max_bytes: int, deadline: float, reading_socket) -> bytes | None:
     data = bytearray()
-    while len(data) <= max_bytes and monotonic() < deadline:
+    while len(data) <= max_bytes:
+        reading_socket.settimeout(_remaining_timeout(deadline))
         chunk = response.read1(min(65536, max_bytes + 1 - len(data)))
         if not chunk:
             return bytes(data)
@@ -291,6 +301,7 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
     network_deadline = monotonic() + network_timeout
     deadline = min(deadline, network_deadline) if deadline is not None else network_deadline
     connection = None
+    response = None
     try:
         for _ in range(4):
             host, address = _address(url, allowed_hosts)
@@ -304,9 +315,13 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
                 "User-Agent": "ZhihuAnswerRevisit/0.1", "Accept-Encoding": "gzip" if allow_gzip else "identity",
                 "Accept": "text/html,application/xhtml+xml,text/plain",
             })
+            reading_socket = connection.sock
+            reading_socket.settimeout(_remaining_timeout(deadline))
             response = connection.getresponse()
             if response.status in REDIRECTS:
                 location = response.getheader("Location")
+                response.close()
+                response = None
                 connection.close()
                 connection = None
                 if not location:
@@ -318,7 +333,7 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
             if (response.status != 200 or mime not in {"text/html", "application/xhtml+xml", "text/plain"}
                     or (encoding != "identity" and not (allow_gzip and encoding == "gzip"))):
                 return None
-            raw = _read_bounded(response, max_bytes, deadline) if allow_gzip else response.read(max_bytes + 1)
+            raw = _read_bounded(response, max_bytes, deadline, reading_socket)
             if raw is None:
                 return None
             if encoding == "gzip":
@@ -343,5 +358,7 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
     except (OSError, ValueError, LookupError, HTTPException, EOFError, ZlibError):
         return None
     finally:
+        if response is not None:
+            response.close()
         if connection is not None:
             connection.close()

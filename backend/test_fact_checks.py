@@ -23,7 +23,9 @@ class FactCheckLifecycleTests(unittest.TestCase):
         self.classify = stack.enter_context(patch.object(checks, "_is_tutorial"))
         self.version = stack.enter_context(patch.object(workflow.ArticleWorkflow, "analyze",
             return_value=AnalysisResponse(insufficientEvidence=True)))
-        self.facts = stack.enter_context(patch.object(checks, "check_facts", return_value=([], False)))
+        self.selected_versions = set()
+        self.fact_result = ([], False)
+        self.facts = stack.enter_context(patch.object(checks, "check_facts", side_effect=self.check_facts))
         directory = stack.enter_context(tempfile.TemporaryDirectory())
         app = create_app(Path(directory) / "test.sqlite3")
         self.client = stack.enter_context(TestClient(app))
@@ -34,12 +36,17 @@ class FactCheckLifecycleTests(unittest.TestCase):
             "title": "某场比赛赛果", "segments": [{"id": "1", "text": "主队以三比一获胜。"}],
             "checkFacts": True, "automatic": True}
 
+    def check_facts(self, _batches, *, resolve_version_findings, **_kwargs):
+        self.known_findings = resolve_version_findings(self.selected_versions)
+        return self.fact_result
+
     def test_news_bypasses_tutorial_filter_and_includes_title(self):
         response = self.client.post("/api/checks", json=self.payload)
         self.assertEqual(response.status_code, 200)
         state = response.json()
         self.assertEqual((state["phase"], state["factChecks"]), ("completed", []))
-        self.assertTrue(state["insufficientEvidence"])
+        self.assertFalse(state["insufficientEvidence"])
+        self.version.assert_not_called()
         self.classify.assert_not_called()
         segments = [segment for batch in self.facts.call_args.args[0] for segment in batch]
         self.assertEqual([segment.id for segment in segments], ["revisit-title", "1"])
@@ -53,6 +60,27 @@ class FactCheckLifecycleTests(unittest.TestCase):
         state = self.client.post("/api/checks", json=self.payload).json()
         self.assertEqual((state["phase"], state["factChecks"]), ("completed", []))
         self.assertTrue(state["factCoverageLimited"])
+        self.version.assert_called_once()
+
+    def test_mixed_check_reuses_version_candidates_and_ignores_title_in_version_branch(self):
+        self.payload["segments"].append({"id": "2", "text": "pandas 2 可以调用 DataFrame.append。"})
+        self.selected_versions = {"revisit-title", "2"}
+        state = self.client.post("/api/checks", json=self.payload).json()
+        self.assertEqual((state["phase"], state["checked"]), ("completed", 2))
+        self.version.assert_called_once()
+        self.assertEqual([item.id for item in self.version.call_args.args[0].segments], ["2"])
+
+    def test_mixed_version_failure_keeps_independent_fact_result(self):
+        fact = FactCheck(id="fact", statement="赛果", verdict="supported", explanation="与来源一致",
+                         occurrences=[Occurrence(segmentId="1", quote="主队以三比一获胜")])
+        self.selected_versions = {"1"}
+        self.fact_result = [fact], False
+        self.version.side_effect = HTTPException(503, "temporary")
+        state = self.client.post("/api/checks", json=self.payload).json()
+        self.assertEqual((state["phase"], state["checked"]), ("completed", 1))
+        self.assertEqual(state["factChecks"][0]["verdict"], "supported")
+        self.assertTrue(state["insufficientEvidence"])
+        self.assertIn("版本变化核查未完成", state["message"])
 
     def test_cancelled_fact_result_is_discarded(self):
         def stop(*args, **kwargs):
@@ -80,9 +108,10 @@ class FactCheckLifecycleTests(unittest.TestCase):
         fact = FactCheck(id="fact", statement="赛果", verdict="contradicted", explanation="新的核查结论",
             occurrences=[Occurrence(segmentId="1", quote=finding.quote)],
             replacesFindingIds=[finding.id])
-        self.facts.return_value = [fact], False
+        self.selected_versions = {"1"}
+        self.fact_result = [fact], False
         state = self.client.post("/api/checks", json=self.payload).json()
         self.assertEqual(state["findings"], [])
         self.assertEqual(state["factChecks"][0]["occurrences"], [{"segmentId": "1", "quote": finding.quote}])
         self.assertNotIn("replacesFindingIds", state["factChecks"][0])
-        self.assertEqual(self.facts.call_args.kwargs["known_findings"], [finding])
+        self.assertEqual(self.known_findings, [finding])

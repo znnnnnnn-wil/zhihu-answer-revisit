@@ -17,6 +17,7 @@ Connection = fetch._Connection
 class Response:
     def __init__(self, text="Verified source", status=200, mime="text/plain; charset=utf-8", **headers):
         self.status, self.raw = status, text.encode("utf-8")
+        self.stream = BytesIO(self.raw)
         self.headers = Message()
         self.headers["Content-Type"] = mime
         for name, value in headers.items():
@@ -25,8 +26,11 @@ class Response:
     def getheader(self, name, default=None):
         return self.headers.get(name, default)
 
-    def read(self, size):
-        return self.raw[:size]
+    def read1(self, size):
+        return self.stream.read1(size)
+
+    def close(self):
+        self.stream.close()
 
 
 class ReferenceFetchTests(unittest.TestCase):
@@ -186,6 +190,43 @@ class ReferenceFetchTests(unittest.TestCase):
                 self.assertEqual(record.excerpt if record else None, expected)
         self.assertEqual(self.connection.return_value.request.call_args.kwargs["headers"]["Accept-Encoding"], "gzip")
 
+    def test_plain_download_refreshes_remaining_timeout_between_chunks(self):
+        clock = [0]
+        received = []
+        response = Response()
+
+        def read1(size):
+            received.append(size)
+            clock[0] += 3
+            return b"some source bytes"
+
+        response.read1 = read1
+        self.connection.return_value.getresponse.return_value = response
+        with patch.object(fetch, "monotonic", side_effect=lambda: clock[0]):
+            self.assertIsNone(self.read())
+        self.assertEqual(len(received), 3)
+        self.assertTrue(response.stream.closed)
+        self.assertEqual([call.args[0] for call in self.connection.return_value.sock.settimeout.call_args_list],
+                         [8, 8, 5, 2])
+        self.connection.return_value.close.assert_called_once()
+
+    def test_plain_download_gives_stalled_read_only_remaining_budget(self):
+        clock = [0]
+        response = Response()
+
+        def read1(_size):
+            if clock[0] == 0:
+                clock[0] = 7
+                return b"incomplete"
+            self.assertEqual(self.connection.return_value.sock.settimeout.call_args.args[0], 1)
+            raise TimeoutError()
+
+        response.read1 = read1
+        self.connection.return_value.getresponse.return_value = response
+        with patch.object(fetch, "monotonic", side_effect=lambda: clock[0]):
+            self.assertIsNone(self.read())
+        self.connection.return_value.close.assert_called_once()
+
     def test_rejects_untrusted_or_invalid_initial_urls_without_network(self):
         for url in ("http://docs.python.org/a", "https://evil.test/a", "https://user@docs.python.org/a",
                     "https://docs.python.org:444/a"):
@@ -232,7 +273,11 @@ class ReferenceFetchTests(unittest.TestCase):
                 patch.object(fetch.socket, "create_connection") as connect:
             connection = Connection("docs.python.org", "93.184.215.14", 3)
             connection.connect()
-            connect.assert_called_once_with(("93.184.215.14", 443), 3)
+            address, timeout = connect.call_args.args
+            self.assertEqual(address, ("93.184.215.14", 443))
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 3)
+            connect.return_value.settimeout.assert_called_once()
             context.return_value.wrap_socket.assert_called_once_with(
                 connect.return_value, server_hostname="docs.python.org")
             connection.close()

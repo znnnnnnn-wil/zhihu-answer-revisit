@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 from email.message import Message
+from io import BytesIO
 from time import monotonic
 import unittest
 from unittest.mock import patch
@@ -29,6 +30,55 @@ class FactSourceTests(unittest.TestCase):
     def collect(self, **changes):
         return fact_sources.collect_fact_sources("Worlds 2026 final BLG GEN", "Worlds Finals BLG GEN",
                                                  **({"secret": "fixture", "deadline": monotonic() + 60} | changes))
+
+    def test_chinese_news_identifiers_do_not_reject_english_official_record(self):
+        record = make_record(Evidence(url="https://olympics.com/medals", excerpt="China won 40 gold medals"), "fetched")
+        self.assertEqual(fact_sources._relevant_records([record], ["中国", "巴黎奥运会"]), [record])
+
+    def test_validated_official_api_page_is_read_before_search(self):
+        api = "https://pandas.pydata.org/pandas-docs/version/1.5/reference/api/pandas.DataFrame.append.html"
+        self.choose.return_value = fact_sources.SourceHosts(hosts=["pandas.pydata.org"],
+                                                          referenceUrls=[api], identifiers=["pandas.DataFrame.append"])
+        self.read.return_value = make_record(Evidence(url=api,
+            excerpt="DataFrame.append(other). Append rows, returning a new object."), "fetched")
+        result = self.collect()
+        self.assertEqual([str(item.url) for item in result], [api])
+        self.search.assert_not_called()
+        self.assertTrue(self.read.call_args.kwargs["allow_gzip"])
+
+    def test_unrelated_directory_is_excluded_and_historical_api_can_be_found_in_followup(self):
+        directory = "https://pandas.pydata.org/pandas-docs/version/2.0/reference/frame.html"
+        api = "https://pandas.pydata.org/pandas-docs/version/1.5/reference/api/pandas.DataFrame.append.html"
+        search_result = Evidence(url=directory, excerpt="DataFrame methods")
+        target = Evidence(url=api, excerpt="DataFrame.append")
+        self.choose.side_effect = [
+            fact_sources.SourceHosts(hosts=["pandas.pydata.org"], identifiers=["DataFrame.append"]),
+            fact_sources.SourceFollowup(query="DataFrame.append return value historical documentation"),
+        ]
+        self.search.side_effect = [([search_result], False), ([target], False)]
+        self.read.side_effect = [make_record(Evidence(url=directory, excerpt="DataFrame.to_markdown and DataFrame.style"), "fetched"),
+                                 make_record(Evidence(url=api, excerpt="DataFrame.append returns a new object"), "fetched")]
+        result = self.collect()
+        self.assertEqual([str(item.url) for item in result], [api])
+        self.assertEqual(self.search.call_count, 2)
+
+    def test_proposed_private_or_other_host_url_is_not_downloaded(self):
+        valid = "https://docs.python.org/3/tutorial/datastructures.html#more-on-lists"
+        self.choose.return_value = fact_sources.SourceHosts(hosts=["docs.python.org"],
+            referenceUrls=["https://evil.test/stolen", valid], identifiers=["list.append"])
+        self.read.return_value = make_record(Evidence(url=valid, excerpt="list.append adds an item"), "fetched")
+        self.assertEqual(len(self.collect()), 1)
+        self.read.assert_called_once()
+        self.assertEqual(str(self.read.call_args.args[0].url), valid)
+
+    def test_empty_first_search_can_request_more_specific_search(self):
+        valid = "https://docs.python.org/3/tutorial/datastructures.html#more-on-lists"
+        self.choose.side_effect = [fact_sources.SourceHosts(hosts=["docs.python.org"], identifiers=["list.append"]),
+                                  fact_sources.SourceFollowup(query="Python list.append official reference")]
+        self.search.side_effect = [([], False), ([Evidence(url=valid, excerpt="list.append")], False)]
+        self.read.return_value = make_record(Evidence(url=valid, excerpt="list.append adds an item"), "fetched")
+        self.assertEqual(len(self.collect()), 1)
+        self.assertEqual(self.search.call_count, 2)
 
     def test_official_domain_selection_keeps_original_query_and_downloaded_text(self):
         result = self.collect()
@@ -111,7 +161,7 @@ class FactSourceTests(unittest.TestCase):
         self.assertEqual(len(self.collect()), 3)
         self.assertEqual(self.read.call_count, 3)
         self.read.reset_mock()
-        active = iter([True, True, True, False])
+        active = iter([True, True, True, True, False])
         self.assertEqual(self.collect(active=lambda: next(active, False)), [])
         self.assertEqual(self.read.call_count, 1)
 
@@ -120,7 +170,7 @@ class FactSourceTests(unittest.TestCase):
         response.headers = Message()
         response.headers["Content-Type"] = "text/plain; charset=utf-8"
         response.getheader.side_effect = lambda name, default=None: response.headers.get(name, default)
-        response.read.return_value = b"GEN 1 3 BLG Worlds Finals"
+        response.read1.side_effect = BytesIO(b"GEN 1 3 BLG Worlds Finals").read1
         with patch.object(reference_fetch.socket, "getaddrinfo", return_value=PUBLIC) as dns, \
                 patch.object(reference_fetch, "_Connection") as connection:
             connection.return_value.getresponse.return_value = response
@@ -150,14 +200,15 @@ class FactSourceTests(unittest.TestCase):
         response.headers = Message()
         response.headers["Content-Type"] = "text/html; charset=utf-8"
         response.getheader.side_effect = lambda name, default=None: response.headers.get(name, default)
-        response.read.return_value = html.encode()
+        response.read1.side_effect = BytesIO(html.encode()).read1
         with patch.object(reference_fetch.socket, "getaddrinfo", return_value=PUBLIC), \
                 patch.object(reference_fetch, "_Connection") as connection:
             connection.return_value.getresponse.return_value = response
             record = reference_fetch.fetch_reference(SOURCE, allowed_hosts={"lolesports.com"},
                                                      max_bytes=10_000_000, context_blocks=5)
         self.assertEqual(record.origin, "fetched")
-        response.read.assert_called_once_with(4_000_001)
+        self.assertTrue(response.read1.called)
+        self.assertTrue(all(0 < call.args[0] <= 65536 for call in response.read1.call_args_list))
 
 
 if __name__ == "__main__":
