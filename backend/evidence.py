@@ -106,8 +106,8 @@ class TextExtractor(HTMLParser):
         self.parts.append(data)
 
 
-def search_one(query: SearchQuery, secret: str) -> list[Evidence]:
-    hosts = sorted(set(query.hosts) & trusted_hosts())
+def search_one(query: SearchQuery, secret: str, *, allowed_hosts: set[str] | None = None) -> list[Evidence]:
+    hosts = sorted(set(query.hosts) & (trusted_hosts() if allowed_hosts is None else allowed_hosts))
     if not hosts or not query.query.strip():
         return []
     params = urlencode({
@@ -151,14 +151,16 @@ def search_one(query: SearchQuery, secret: str) -> list[Evidence]:
     return evidence
 
 
-def search_evidence(plan: SearchPlan, secret: str) -> tuple[list[Evidence], bool]:
-    queries = [query for query in plan.queries if set(query.hosts) & trusted_hosts()]
+def search_evidence(plan: SearchPlan, secret: str, *, allowed_hosts: set[str] | None = None) -> tuple[list[Evidence], bool]:
+    hosts = trusted_hosts() if allowed_hosts is None else allowed_hosts
+    queries = [query for query in plan.queries if set(query.hosts) & hosts]
     if not queries:
         return [], False
     evidence = []
     failed = False
     with ThreadPoolExecutor(max_workers=2) as executor:
-        tasks = [executor.submit(search_one, query, secret) for query in queries]
+        options = {} if allowed_hosts is None else {"allowed_hosts": allowed_hosts}
+        tasks = [executor.submit(search_one, query, secret, **options) for query in queries]
         for task in tasks:
             try:
                 evidence.extend(task.result())
