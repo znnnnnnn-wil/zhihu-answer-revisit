@@ -27,7 +27,7 @@ def finding(segment="0", **changes):
 
 def confirmed(*findings, actual="10", expected="6"):
     return [{"findingId": item.id, "verdict": "confirmed", "fragmentIds": [1],
-             "actual": actual, "expected": expected} for item in findings]
+             "actual": actual, "expected": expected, "suggestionFragmentIds": [1]} for item in findings]
 
 
 def segments_for(findings):
@@ -148,6 +148,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result.groups[0].findingIds, [item.id for item in accepted])
         self.assertEqual(result.pending, [])
         self.assertIsNone(result.message)
+
+    def test_supported_change_does_not_publish_an_unchecked_fix(self):
+        quote = "df.append(rows)"
+        candidate = finding().model_copy(update={"quote": quote, "evidenceUrl": Evidence(url=PANDAS_APPEND_URL, excerpt="pandas").url,
+                                                 "suggestion": "pd.concat([df, rows], ignore_index=True)"})
+        record = EvidenceRecord(id="pandas", url=PANDAS_APPEND_URL, origin="fetched",
+                                excerpt="DataFrame.append() was removed; use concat() instead.")
+        flow = self.flow()
+        flow.records = {record.id: record}
+        for suggestion, references, allowed in (
+            (candidate.suggestion, [1], False), ("pd.concat([df, rows])", [], False),
+            ("pd.concat([df, rows])", [99], False), ("pd.concat([df, rows])", [1], True),
+        ):
+            with self.subTest(suggestion=suggestion, references=references):
+                item = candidate.model_copy(update={"suggestion": suggestion})
+                verdict = confirmed(item, actual=quote, expected="was removed")[0]
+                verdict["suggestionFragmentIds"] = references
+                self.review.return_value = ReviewDecision.model_validate({"verdicts": [verdict]})
+                result = flow.finish([item], segments_for([item]))
+                self.assertEqual(result.findings[0].quote, quote)
+                self.assertEqual(result.findings[0].suggestion,
+                                 suggestion if allowed else "具体改法尚未核实，请查看下方官方文档。")
 
     def test_no_second_review_when_supplement_does_not_add_source_text(self):
         candidate = finding()
@@ -305,7 +327,7 @@ class WorkflowRoundTripTests(unittest.TestCase):
         self.assertEqual(state["checked"], 25)
         self.assertEqual(len(state["groups"]), 1)
         self.assertEqual(state["groups"][0]["findingIds"], [item.id for item in findings])
-        self.assertEqual(state["groups"][0]["suggestion"], "使用 pd.concat。")
+        self.assertEqual(state["groups"][0]["suggestion"], "使用 pd.concat")
         self.assertEqual(state["groups"][0]["citations"][0]["quote"], official)
         self.assertTrue(state["groups"][0]["confirmationKey"])
         self.assertEqual([item["segmentId"] for item in state["findings"]], ["0", "24"])

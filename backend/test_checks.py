@@ -185,6 +185,11 @@ class CheckTests(unittest.TestCase):
         self.classify.assert_not_called()
 
         data["evidence"] = [{"url": "https://docs.python.org/3/", "excerpt": "Python 3 documentation"}]
+        with_snippet_only = self.start(data)
+        self.assertTrue(with_snippet_only["insufficientEvidence"])
+        self.research.collect.side_effect = None
+        self.research.collect.return_value = [EvidenceRecord(
+            id="python", url=data["evidence"][0]["url"], origin="fetched", excerpt="print is a built-in function.")]
         with_evidence = self.start(data)
         self.assertEqual((with_evidence["phase"], with_evidence["findings"]), ("completed", []))
         self.assertFalse(with_evidence["insufficientEvidence"])

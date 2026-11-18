@@ -198,8 +198,8 @@ class ReviewTests(unittest.TestCase):
                                             target_environment="PC 1.8")
         payload = model.call_args.args[-1]
         self.assertEqual(payload["targetEnvironment"], "PC 1.8")
-        self.assertNotIn("summary", payload["findings"][0])
-        self.assertNotIn("suggestion", payload["findings"][0])
+        self.assertEqual(payload["findings"][0]["summary"], self.findings[0].summary)
+        self.assertEqual(payload["findings"][0]["suggestion"], self.findings[0].suggestion)
         self.assertEqual(payload["evidence"][0]["fragments"], [
             {"id": 1, "text": "Sprint cooldown changed from 10 to 6 seconds."}])
         confirmed, pending, citations = review.validate_findings(result, self.findings[:1], [evidence], segments)

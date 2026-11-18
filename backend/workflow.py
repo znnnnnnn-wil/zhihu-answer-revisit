@@ -12,7 +12,7 @@ from .evidence import known_evidence, trusted_hosts
 from .grounding import IssueGroup, make_record
 from .llm import ModelTimeout
 from .research import ResearchAgent
-from .review import review_findings, review_payload, validate_findings, validate_groups
+from .review import review_findings, review_payload, supported_suggestions, validate_findings, validate_groups
 
 
 logger = logging.getLogger(__name__)
@@ -54,27 +54,39 @@ class ArticleWorkflow:
         if not review_fits(findings, records, segments, self.title, self.target_environment):
             return VersionReview(pending=findings, message="本次内容超出版本复核范围。")
 
+        approved_fixes = set()
         result = VersionReview(pending=findings)
         try:
             decision = review_findings(findings, records, segments, title=self.title, target_environment=self.target_environment)
             if not self.active():
                 return VersionReview()
             confirmed, pending, support = validate_findings(decision, findings, records, segments)
+            approved_fixes.update(supported_suggestions(decision, confirmed, records))
             groups = validate_groups(decision, confirmed, records, support_by_finding_id=support)
             result = VersionReview(confirmed, groups, pending, "部分版本提醒缺少可核实的依据。" if pending else None)
             pending_ids = {item.id for item in pending}
             followups = [item for item in decision.followups
                          if set(item.findingIds) <= pending_ids and set(item.hosts) & trusted_hosts()]
             if followups and not self.research.exhausted:
-                self._complete_followups(result, support, followups, findings, segments)
+                self._complete_followups(result, support, followups, findings, segments, approved_fixes)
         except (HTTPException, OSError, ValueError, TypeError) as error:
             timed_out = isinstance(error, (ModelTimeout, TimeoutError))
             logger.warning("Version review failed: %s, status=%s, timeout=%s, pending=%d",
                            type(error).__name__, getattr(error, "status_code", None), timed_out, len(result.pending))
             result.message = "版本复核超时。" if timed_out else "版本复核未完成。"
-        return result if self.active() else VersionReview()
+        if not self.active():
+            return VersionReview()
+        published = {item.id: item if item.id in approved_fixes else item.model_copy(update={
+            "suggestion": "具体改法尚未核实，请查看下方官方文档。"
+        }) for item in result.findings}
+        for group in result.groups:
+            suggestions = {published[key].suggestion for key in group.findingIds}
+            group.suggestion = suggestions.pop() if len(suggestions) == 1 else None
+            group.findingIds = [published[key].id for key in group.findingIds]
+        result.findings = list(published.values())
+        return result
 
-    def _complete_followups(self, result, support, followups, findings, segments):
+    def _complete_followups(self, result, support, followups, findings, segments, approved_fixes):
         affected = {item for followup in followups for item in followup.findingIds}
         reread = self.research.collect(segments_for_followup(segments, result.pending, followups), [], followups,
                                        title=self.title)
@@ -90,7 +102,9 @@ class ArticleWorkflow:
         decision = review_findings(reviewed, records, segments, title=self.title, target_environment=self.target_environment)
         if not self.active():
             return
-        _, pending, more_support = validate_findings(decision, reviewed, records, segments)
+        newly_confirmed, pending, more_support = validate_findings(decision, reviewed, records, segments)
+        approved_fixes.difference_update(more_support)
+        approved_fixes.update(supported_suggestions(decision, newly_confirmed, records))
         unresolved_ids = {item.id for item in pending}
         dismissed = {item.id for item in reviewed} - unresolved_ids - more_support.keys()
         combined_support = {item: citations for item, citations in support.items() if item not in dismissed}
