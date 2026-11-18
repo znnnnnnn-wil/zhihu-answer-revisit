@@ -2,6 +2,7 @@ from email.message import Message
 from gzip import compress
 from http.client import BadStatusLine
 from io import BytesIO
+import json
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,24 @@ from backend.evidence import Evidence
 URL = "https://docs.python.org/3/whatsnew/3.10.html"
 PUBLIC = [(2, 1, 6, "", ("93.184.215.14", 443))]
 Connection = fetch._Connection
+
+
+class PublicTutorialSourceTests(unittest.TestCase):
+    def test_open_search_omits_filter_and_accepts_a_new_project_domain(self):
+        url = "https://www.selenium.dev/documentation/"
+        payload = {"Code": 0, "Data": {"Items": [{"Url": url, "ContentText": "<p>Release notes</p>"}]}}
+        with patch.object(evidence, "urlopen", return_value=BytesIO(json.dumps(payload).encode())) as request:
+            items = evidence.search_one(evidence.SearchQuery(query="Selenium locator changes"), "fixture", open_search=True)
+        self.assertEqual([str(item.url) for item in items], [url])
+        self.assertNotIn("Filter=", request.call_args.args[0].full_url)
+
+    def test_open_read_accepts_public_hosts_and_rejects_private_addresses(self):
+        url = "https://www.selenium.dev/documentation/"
+        with patch.object(fetch.socket, "getaddrinfo", return_value=PUBLIC):
+            self.assertEqual(fetch._address(url, public=True), ("www.selenium.dev", "93.184.215.14"))
+        with patch.object(fetch.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+            with self.assertRaises(ValueError):
+                fetch._address(url, public=True)
 
 
 class Response:

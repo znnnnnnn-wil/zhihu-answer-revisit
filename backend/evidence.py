@@ -17,7 +17,7 @@ class Evidence(BaseModel):
 
 class SearchQuery(BaseModel):
     query: str = Field(min_length=1, max_length=240)
-    hosts: list[str] = Field(min_length=1, max_length=3)
+    hosts: list[str] = Field(default_factory=list, max_length=3)
 
 
 class SearchPlan(BaseModel):
@@ -106,16 +106,16 @@ class TextExtractor(HTMLParser):
         self.parts.append(data)
 
 
-def search_one(query: SearchQuery, secret: str, *, allowed_hosts: set[str] | None = None) -> list[Evidence]:
-    hosts = sorted(set(query.hosts) & (trusted_hosts() if allowed_hosts is None else allowed_hosts))
-    if not hosts or not query.query.strip():
+def search_one(query: SearchQuery, secret: str, *, allowed_hosts: set[str] | None = None,
+               open_search: bool = False) -> list[Evidence]:
+    hosts = [] if open_search else sorted(set(query.hosts) & (trusted_hosts() if allowed_hosts is None else allowed_hosts))
+    if not query.query.strip() or (not open_search and not hosts):
         return []
-    params = urlencode({
-        "Query": query.query.strip(), "Count": 5, "SearchDB": "all",
-        "Filter": "(" + " OR ".join(f'host=="{host}"' for host in hosts) + ")",
-    })
+    filters = {"Query": query.query.strip(), "Count": 5, "SearchDB": "all"}
+    if not open_search:
+        filters["Filter"] = "(" + " OR ".join(f'host=="{host}"' for host in hosts) + ")"
     request = Request(
-        "https://developer.zhihu.com/api/v1/content/global_search?" + params,
+        "https://developer.zhihu.com/api/v1/content/global_search?" + urlencode(filters),
         headers={
             "Authorization": f"Bearer {secret}",
             "X-Request-Timestamp": str(int(time.time())),
@@ -139,7 +139,9 @@ def search_one(query: SearchQuery, secret: str, *, allowed_hosts: set[str] | Non
             continue
         try:
             parts = urlsplit(url)
-            if parts.scheme != "https" or parts.hostname not in hosts or parts.username:
+            if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                    or parts.password is not None or parts.port not in (None, 443)
+                    or (not open_search and parts.hostname not in hosts)):
                 continue
             parser = TextExtractor()
             parser.feed(excerpt)

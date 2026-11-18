@@ -44,15 +44,17 @@ class _Connection(HTTPSConnection):
             raise
 
 
-def _address(url: str, allowed_hosts: set[str] | None = None) -> tuple[str, str]:
+def _address(url: str, allowed_hosts: set[str] | None = None, *, public: bool = False) -> tuple[str, str]:
     parts = urlsplit(url)
     host = parts.hostname or ""
-    hosts = trusted_hosts() if allowed_hosts is None else allowed_hosts
-    if (parts.scheme != "https" or host not in hosts or parts.username is not None
+    if (parts.scheme != "https" or not host or parts.username is not None
             or parts.password is not None or parts.port not in (None, 443)):
         raise ValueError("untrusted reference")
+    if not public and host not in (trusted_hosts() if allowed_hosts is None else allowed_hosts):
+        raise ValueError("untrusted reference")
     addresses = {row[4][0] for row in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
-    if not addresses or any(not ip_address(address).is_global for address in addresses):
+    parsed = [ip_address(address) for address in addresses]
+    if not parsed or any(not address.is_global or address.is_multicast or address.is_reserved for address in parsed):
         raise ValueError("non-public reference address")
     return host, sorted(addresses)[0]
 
@@ -293,7 +295,7 @@ def _read_bounded(response, max_bytes: int, deadline: float, reading_socket) -> 
 def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] | None = None,
                     deadline: float | None = None, max_bytes: int = MAX_BYTES,
                     context_blocks: int = 0, allow_gzip: bool = False,
-                    network_timeout: int = TIMEOUT) -> EvidenceRecord | None:
+                    network_timeout: int = TIMEOUT, public: bool = False) -> EvidenceRecord | None:
     """Return downloaded text or None. TIMEOUT is a soft network budget:
 
     System DNS resolution cannot be interrupted; socket operations also have timeouts.
@@ -306,7 +308,7 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
     response = None
     try:
         for _ in range(4):
-            host, address = _address(url, allowed_hosts)
+            host, address = _address(url, allowed_hosts, public=True) if public else _address(url, allowed_hosts)
             remaining = deadline - monotonic()
             if remaining <= 0:
                 return None
@@ -352,7 +354,7 @@ def fetch_reference(item: Evidence, hint: str = "", *, allowed_hosts: set[str] |
                                          item.excerpt, hint, min(max(context_blocks, 0), 5))
             excerpt = excerpt[:MAX_EXCERPT]
             links = []
-            if mime != "text/plain":
+            if mime != "text/plain" and not public:
                 parser = _Links(url, trusted_hosts() if allowed_hosts is None else allowed_hosts)
                 parser.feed(text)
                 parser.close()

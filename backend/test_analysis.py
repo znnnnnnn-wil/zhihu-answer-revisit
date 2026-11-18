@@ -18,7 +18,7 @@ BUILTIN_URL = "https://docs.python.org/3.10/whatsnew/3.10.html#removed"
 def finding(**changes):
     value = {"segmentId": "step", "quote": QUOTE, "summary": "版本变化", "affectedVersions": "3.10+",
              "suggestion": "from collections.abc import Iterable", "evidenceUrl": BUILTIN_URL, **changes}
-    return analysis.Finding.model_validate(value).model_dump(mode="json")
+    return analysis.Finding.model_validate(value).model_dump(mode="json", exclude_none=True)
 
 
 class AnalysisTests(unittest.TestCase):
