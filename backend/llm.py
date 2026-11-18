@@ -42,6 +42,13 @@ def model_settings() -> tuple[str, str, str]:
     return base_url, api_key, model
 
 
+def review_settings(settings: tuple[str, str, str]) -> tuple[str, str, str]:
+    base_url, api_key, model = settings
+    return (os.environ.get("ZHIHU_REVIEW_LLM_BASE_URL", "").strip() or base_url,
+            os.environ.get("ZHIHU_REVIEW_LLM_API_KEY", "").strip() or api_key,
+            os.environ.get("ZHIHU_REVIEW_LLM_MODEL", "").strip() or model)
+
+
 ModelResponse = TypeVar("ModelResponse", bound=BaseModel)
 
 

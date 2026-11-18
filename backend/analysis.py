@@ -41,6 +41,7 @@ class AnalysisRequest(ZhihuSource):
 
 class Finding(BaseModel):
     segmentId: str = Field(min_length=1, max_length=100)
+    offset: int | None = Field(default=None, ge=0)
     quote: str = Field(min_length=1, max_length=2000)
     summary: str = Field(min_length=1, max_length=1000)
     affectedVersions: str = Field(min_length=1, max_length=200)
@@ -51,8 +52,10 @@ class Finding(BaseModel):
     @property
     def id(self) -> str:
         # 同一原文可以涉及不同问题；身份不能只由位置和引文决定。
-        return identity("f-", [self.segmentId, self.quote, self.summary, self.affectedVersions,
-                               self.suggestion, str(self.evidenceUrl)])
+        values = [self.segmentId, self.quote, self.summary, self.affectedVersions, self.suggestion, str(self.evidenceUrl)]
+        if self.offset is not None:
+            values.append(self.offset)
+        return identity("f-", values)
 
 
 class AnalysisResponse(BaseModel):
