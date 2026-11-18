@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from threading import Event
+from time import monotonic, sleep
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,10 +11,9 @@ from urllib.error import HTTPError
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend import article_check, checks, llm, workflow
-from backend.analysis import AnalysisResponse, Finding, analyze_segments
+from backend import article_check, checks, llm
 from backend.evidence import Evidence
-from backend.grounding import EvidenceRecord, make_record
+from backend.grounding import make_record
 from backend.main import create_app
 
 
@@ -22,56 +22,67 @@ def payload(count=1, text="print(1)", **changes):
             "segments": [{"id": str(index), "text": text} for index in range(count)], **changes}
 
 
-def finding(segment_id):
-    return Finding(segmentId=segment_id, quote="print(1)", summary="版本变化", affectedVersions="2+",
-                   suggestion="使用新版接口", evidenceUrl="https://docs.python.org/3/")
-
 
 class CheckTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.dict(llm.os.environ, {
-            "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture", "ZHIHU_LLM_MODEL": "fixture"}))
-        self.classify = stack.enter_context(patch.object(llm, "complete_json", return_value={"isTutorial": True}))
-        self.analyze = stack.enter_context(patch.object(workflow, "analyze_segments", return_value=AnalysisResponse(message="覆盖说明")))
-        self.research = stack.enter_context(patch.object(workflow, "ResearchAgent")).return_value
-        self.research.collect.side_effect = lambda _segments, seeds, **_context: seeds
+            "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture", "ZHIHU_LLM_MODEL": "fixture",
+            "ZHIHU_ACCESS_SECRET": ""}, clear=True))
+        self.classify = stack.enter_context(patch.object(
+            llm, "complete_json", return_value={"isTutorial": True, "suspects": []}))
+        self.search = stack.enter_context(patch.object(article_check, "search_one", return_value=[]))
+        self.fetch = stack.enter_context(patch.object(article_check, "fetch_reference", return_value=None))
         self.directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.app = create_app(Path(self.directory) / "checks.sqlite3")
         self.client = stack.enter_context(TestClient(self.app))
         self.manager = self.app.state.check_manager
-        stack.enter_context(patch.object(self.manager._executor, "submit", side_effect=lambda fn, *args: fn(*args)))
 
-    def start(self, data, owner=None):
+    def start(self, data, owner=None, *, wait=True):
         headers = {"X-Revisit-Owner": owner} if owner else {}
         response = self.client.post("/api/checks", json=data, headers=headers)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("no-store", response.headers["cache-control"])
-        return response.json()
+        state = response.json()
+        deadline = monotonic() + 3
+        while wait and state["phase"] not in checks.FINISHED and monotonic() < deadline:
+            sleep(0.005)
+            state = self.client.get("/api/checks/" + state["id"]).json()
+        if wait:
+            self.assertIn(state.get("phase"), checks.FINISHED, state)
+        return state
 
-    def start_text(self, data):
-        from time import monotonic, sleep
+    def test_non_tutorial_and_strict_decision(self):
+        for decision, phase in ((False, "skipped"), ("false", "failed")):
+            with self.subTest(decision=decision):
+                self.classify.return_value = {"isTutorial": decision, "suspects": []}
+                state = self.start(payload(title=str(decision)))
+                self.assertEqual(state["phase"], phase)
+        self.search.assert_not_called()
+        self.fetch.assert_not_called()
 
-        with ThreadPoolExecutor(max_workers=1) as executor, patch.object(self.manager, "_executor", executor):
+    def test_one_scan_for_925_short_fragments_and_no_search_without_suspects(self):
+        data = payload(925, "一行简短的正文")
+        body = "\n\n".join(item["text"] for item in data["segments"])
+        for legacy in (True, False):
+            self.classify.reset_mock()
+            if not legacy:
+                data.pop("segments")
+                data["text"] = body
             state = self.start(data)
-            deadline = monotonic() + 3
-            while state["phase"] not in checks.FINISHED and monotonic() < deadline:
-                sleep(0.005)
-                state = self.client.get("/api/checks/" + state["id"]).json()
-            self.assertIn(state["phase"], checks.FINISHED)
-            return state
+            self.assertEqual((state["phase"], state["checked"], state["total"]), ("completed", 1, 1))
+            self.assertFalse(state["insufficientEvidence"])
+            self.classify.assert_called_once()
+            self.assertEqual(self.classify.call_args.args[4]["text"], body)
+        self.search.assert_not_called()
+        self.fetch.assert_not_called()
 
     def test_open_sources_review_model_and_utf16_location(self):
         quote = "driver.find_element_by_id('submit')"
         body = "🐍 Selenium 安装教程\n\n" + quote + "\n\nresult_list.append(combined)"
         source = Evidence(url="https://www.selenium.dev/releases/4.3", excerpt="Older locator methods were removed.")
-        search = patch.object(article_check, "search_one", return_value=[source])
-        fetch = patch.object(article_check, "fetch_reference", return_value=None)
-        self.search = search.start()
-        self.fetch = fetch.start()
-        self.addCleanup(search.stop)
-        self.addCleanup(fetch.stop)
+        self.search.return_value = [source]
         verdict = {"candidate": 0, "sourceId": make_record(source, "search").id,
                    "summary": "旧元素定位方法已移除", "affectedVersions": "Selenium 4.3+",
                    "suggestion": "使用 driver.find_element(By.ID, 'submit')，导入 By。"}
@@ -80,7 +91,7 @@ class CheckTests(unittest.TestCase):
             {"findings": [verdict], "insufficientEvidence": False},
         ]
         with patch.dict(llm.os.environ, {"ZHIHU_REVIEW_LLM_MODEL": "reviewer", "ZHIHU_ACCESS_SECRET": "fixture"}):
-            state = self.start_text({**payload(0), "text": body})
+            state = self.start({**payload(0), "text": body})
         self.assertEqual(state["phase"], "completed")
         self.assertEqual(state["groups"], [])
         self.assertEqual(len(state["findings"]), 1)
@@ -98,119 +109,41 @@ class CheckTests(unittest.TestCase):
             {"findings": [{"candidate": 0, "sourceId": "unavailable", "summary": "变化",
                            "affectedVersions": "2.0", "suggestion": "升级改法"}], "insufficientEvidence": False},
         ]
-        state = self.start_text({**payload(0), "text": "print(1)", "automatic": False})
+        state = self.start(payload(automatic=False))
         self.assertEqual(state["phase"], "completed")
         self.assertTrue(state["insufficientEvidence"])
         self.assertEqual(state["findings"], [])
 
-    def test_non_tutorial_and_strict_decision(self):
-        for decision, phase in ((False, "skipped"), ("false", "failed")):
-            with self.subTest(decision=decision):
-                self.classify.return_value = {"isTutorial": decision}
-                state = self.start(payload(title=str(decision)))
-                self.assertEqual(state["phase"], phase)
-                self.analyze.assert_not_called()
-
-    def test_manual_bypasses_classifier_and_retains_coverage(self):
-        candidate = Finding(segmentId="0", quote="from collections import Iterable", summary="旧导入路径已移除",
-                            affectedVersions="Python 3.10+", suggestion="从 collections.abc 导入 Iterable",
-                            evidenceUrl="https://docs.python.org/3.10/whatsnew/3.10.html#removed")
-        record = EvidenceRecord(id="python310", url=candidate.evidenceUrl,
-                                excerpt="Removed deprecated aliases to Collections Abstract Base Classes from the collections module. Iterable is available as collections.abc.Iterable.",
-                                origin="fetched")
-        self.research.collect.side_effect = None
-        self.research.collect.return_value = [record]
-        self.analyze.return_value = AnalysisResponse(findings=[candidate], message="覆盖说明")
-        self.classify.return_value = {"verdicts": [
-            {"findingId": candidate.id, "verdict": "confirmed", "fragmentIds": [1],
-             "actual": "collections.Iterable", "expected": "collections.abc.Iterable"},
-        ]}
-        data = payload(text=candidate.quote, automatic=False, omittedCharacters=42)
-        state = self.start(data)
-        self.assertEqual((state["phase"], state["checked"], state["total"]), ("completed", 1, 1))
-        self.assertEqual(len(state["findings"]), 1)
-        self.assertIn("覆盖说明", state["message"])
-        self.assertIn("42", state["message"])
-        self.classify.assert_called_once()
-        self.assertIn("findings", self.classify.call_args.args[4])
-        self.assertNotEqual(state["id"], self.start(data)["id"])
-
-    def test_review_keeps_only_the_incorrect_map_example(self):
-        origin = "https://docs.python.org/3/whatsnew/3.0.html"
-        quotes = {
-            "block-18": ">>> map(add,numbers)\n[1, 2, 3, 4, 5]",
-            "block-23": "将所有的结果返回一个 map 对象，这个对象是个迭代器。",
-            "block-25": ">>> list(map(lambda x,y: x + y,list1,list2))\n[6, 8, 10, 12]",
-            "block-31": ">>> list(filter(lambda x: x > 0,numbers))\n[1, 2, 3]",
-        }
-        candidates = [Finding(segmentId=key, quote=quote, summary="需要核对 Python 3 返回值",
-                              affectedVersions="Python 3", suggestion="使用 list() 转换", evidenceUrl=origin)
-                      for key, quote in quotes.items()]
-        self.research.collect.side_effect = None
-        self.research.collect.return_value = [
-            EvidenceRecord(id="python3", url=origin, excerpt="map() and filter() return iterators.", origin="fetched"),
-        ]
-        self.analyze.side_effect = analyze_segments
-
-        def model(_base, _key, _name, _prompt, request, **_options):
-            if "findings" not in request:
-                return {"findings": [item.model_dump(mode="json") for item in candidates]}
-            self.assertEqual([item["id"] for item in request["findings"]], ["F1", "F2", "F3", "F4"])
-            self.assertEqual(request["evidence"][0]["fragments"][0]["text"], "map() and filter() return iterators.")
-            verdicts = [
-                {"findingId": "F1", "verdict": "confirmed", "fragmentIds": [1],
-                 "actual": "list", "expected": "iterator"},
-                *[{"findingId": alias, "verdict": "dismissed", "fragmentIds": []} for alias in ("F2", "F3", "F4")],
-            ]
-            if false_confirm:
-                verdicts[1].update(verdict="confirmed", fragmentIds=[1], actual="ＩＴＥＲＡＴＯＲ", expected="iterator")
-            return {"verdicts": verdicts}
-
+    def test_review_rejects_list_append_and_preserves_each_confirmed_code_location(self):
+        old = "df = df.append(new_rows)"
+        ordinary = "result_list.append(combined)"
+        segments = [{"id": "imports", "text": "import pandas as pd"},
+                    {"id": "first", "text": "旧示例一\n" + old},
+                    {"id": "ordinary", "text": "result_list = []\n" + ordinary},
+                    {"id": "last", "text": "旧示例二\n" + old}]
+        source = Evidence(url="https://pandas.pydata.org/docs/whatsnew/v2.0.0.html", excerpt="DataFrame.append was removed.")
+        self.search.return_value = [source]
+        def model(_base, _key, _name, _prompt, data, **kwargs):
+            self.assertIn("import pandas as pd", data["text"])
+            self.assertIn("result_list = []", data["text"])
+            if "candidates" not in data:
+                return {"isTutorial": True, "suspects": [
+                    {"quote": old, "context": "旧示例一\n" + old, "question": "pandas append removed"},
+                    {"quote": ordinary, "question": "Python list append"},
+                    {"quote": old, "context": "旧示例二\n" + old, "question": "pandas append removed"},
+                ]}
+            self.assertEqual([row["quote"] for row in data["candidates"]], [old, ordinary, old])
+            return {"findings": [{"candidate": index, "sourceId": make_record(source, "search").id,
+                                  "summary": "DataFrame.append 已移除", "affectedVersions": "pandas 2.0+",
+                                  "suggestion": "改用 pd.concat"} for index in (0, 2)], "insufficientEvidence": False}
         self.classify.side_effect = model
-        data = payload(sourceUrl="https://zhuanlan.zhihu.com/p/42913527", automatic=False,
-                       segments=[{"id": key, "text": quote} for key, quote in quotes.items()])
-        for false_confirm in (False, True):
-            with self.subTest(false_confirm=false_confirm):
-                self.classify.reset_mock()
-                state = self.start(data)
-                self.assertEqual(state["phase"], "completed")
-                self.assertEqual([item["segmentId"] for item in state["findings"]], ["block-18"])
-                self.assertEqual([item["quote"] for item in state["findings"]], [quotes["block-18"]])
-                self.assertEqual((state["groups"], state["unverifiedVersionFindings"]), ([], []))
-                self.assertEqual(self.classify.call_count, 2)
-
-    def test_return_type_evidence_cannot_confirm_a_performance_claim(self):
-        candidate = Finding(
-            segmentId="0", quote="这些函数在 Python3 中也优化了它们的性能。",
-            summary="运行速度没有提升", affectedVersions="Python 3",
-            suggestion="删除性能提升的说法", evidenceUrl="https://docs.python.org/3/whatsnew/3.0.html",
-        )
-        record = EvidenceRecord(id="python3", url=candidate.evidenceUrl,
-                                excerpt="map() and filter() return iterators.", origin="fetched")
-        self.research.collect.side_effect = None
-        self.research.collect.return_value = [record]
-        self.analyze.return_value = AnalysisResponse(findings=[candidate])
-        self.classify.return_value = {"verdicts": [{
-            "findingId": "F1", "verdict": "confirmed", "fragmentIds": [1],
-            "actual": "speed improvement", "expected": "no speed improvement",
-        }]}
-        state = self.start(payload(text=candidate.quote, automatic=False))
+        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": "fixture"}):
+            state = self.start(payload(segments=segments, automatic=False))
         self.assertEqual(state["phase"], "completed")
-        self.assertEqual((state["findings"], state["groups"]), ([], []))
-        self.assertEqual([item["id"] for item in state["unverifiedVersionFindings"]], [candidate.id])
-
-    def test_timeout_keeps_candidates_out_of_confirmed_findings(self):
-        candidate = finding("0")
-        record = EvidenceRecord(id="fixture", url=candidate.evidenceUrl, excerpt="Official migration guidance.", origin="fetched")
-        self.research.collect.side_effect = None
-        self.research.collect.return_value = [record]
-        self.analyze.return_value = AnalysisResponse(findings=[candidate])
-        self.classify.side_effect = TimeoutError("fixture model read timeout")
-        state = self.start(payload(automatic=False))
-        self.assertEqual(state["phase"], "completed")
-        self.assertEqual((state["findings"], state["groups"]), ([], []))
-        self.assertEqual([item["id"] for item in state["unverifiedVersionFindings"]], [candidate.id])
-        self.assertTrue(state["reviewMessage"])
+        self.assertEqual([item["segmentId"] for item in state["findings"]], ["first", "last"])
+        self.assertEqual(state["groups"], [])
+        self.assertEqual(self.classify.call_count, 2)
+        self.assertEqual(self.search.call_count, 2)
 
     def test_automatic_reuses_query_variants_but_not_changed_content(self):
         first = self.start(payload())
@@ -219,114 +152,6 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(self.classify.call_count, 1)
         self.assertNotEqual(first["id"], self.start(payload(text="print(2)"))["id"])
 
-    def test_batches_respect_both_limits(self):
-        for count, text in ((16, "x" * 6000), (50, "x")):
-            self.analyze.reset_mock()
-            state = self.start(payload(count, text, automatic=False))
-            self.assertEqual(state["checked"], count)
-            for call in self.analyze.call_args_list:
-                segments = call.args[0].segments
-                self.assertLessEqual(len(segments), 24)
-                self.assertLessEqual(sum(len(item.text) for item in segments), 16000)
-
-    def test_completion_distinguishes_no_findings_from_insufficient_evidence(self):
-        self.analyze.side_effect = analyze_segments
-        self.classify.return_value = {"findings": []}
-        data = payload(automatic=False)
-        without_evidence = self.start(data)
-        self.assertEqual((without_evidence["phase"], without_evidence["findings"]), ("completed", []))
-        self.assertTrue(without_evidence["insufficientEvidence"])
-        self.classify.assert_not_called()
-
-        data["evidence"] = [{"url": "https://docs.python.org/3/", "excerpt": "Python 3 documentation"}]
-        with_snippet_only = self.start(data)
-        self.assertTrue(with_snippet_only["insufficientEvidence"])
-        self.research.collect.side_effect = None
-        self.research.collect.return_value = [EvidenceRecord(
-            id="python", url=data["evidence"][0]["url"], origin="fetched", excerpt="print is a built-in function.")]
-        with_evidence = self.start(data)
-        self.assertEqual((with_evidence["phase"], with_evidence["findings"]), ("completed", []))
-        self.assertFalse(with_evidence["insufficientEvidence"])
-
-        self.classify.return_value = {"findings": [finding("missing").model_dump(mode="json")]}
-        rejected = self.start(data | {"title": "无法定位的候选提醒"})
-        self.assertEqual((rejected["phase"], rejected["findings"]), ("completed", []))
-        self.assertTrue(rejected["insufficientEvidence"])
-
-    def test_completion_preserves_insufficient_evidence_from_earlier_batch(self):
-        self.analyze.side_effect = [AnalysisResponse(insufficientEvidence=True), AnalysisResponse()]
-        state = self.start(payload(25, automatic=False))
-        self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
-        self.assertTrue(state["insufficientEvidence"])
-
-    def test_later_batch_uses_library_references_from_earlier_body(self):
-        data = payload(count=25, text="A paragraph between code samples.", automatic=False)
-        data["segments"][0]["text"] = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})"
-        data["segments"][-1]["text"] = "df = df.append(other)"
-        self.analyze.side_effect = analyze_segments
-        self.research.collect.side_effect = lambda _segments, seeds, **_context: [
-            make_record(item, "fetched") for item in seeds
-        ]
-
-        def model(_base, _key, _name, _prompt, request, **_options):
-            if "findings" in request:
-                return {"verdicts": [{"findingId": request["findings"][0]["id"],
-                                      "verdict": "confirmed", "fragmentIds": [1],
-                                      "actual": "Pandas supports DataFrame.append()",
-                                      "expected": "Pandas 2.0 removed the deprecated Series.append() and DataFrame.append() methods"}]}
-            self.assertEqual([part["id"] for part in request["segments"]], ["24"])
-            self.assertIn("df = pd.DataFrame", request["articleContext"])
-            evidence = request["evidence"][0]
-            self.assertIn("pandas.pydata.org", evidence["url"])
-            return {"findings": [finding("24").model_dump(mode="json") | {
-                "quote": "df = df.append(other)",
-                "evidenceUrl": evidence["url"],
-            }]}
-
-        self.classify.side_effect = model
-        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": ""}):
-            state = self.start(data)
-        self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
-        self.assertEqual([row["segmentId"] for row in state["findings"]], ["24"])
-        self.assertEqual(self.classify.call_count, 2)
-
-    def test_pandas_references_do_not_hide_later_pydantic_context(self):
-        data = payload(count=25, text="A paragraph between code samples.", automatic=False)
-        for index in range(9):
-            data["segments"][index]["text"] = f"DataFrame example {index} " + "x" * 495
-        data["segments"][23]["text"] = "from pydantic import BaseSettings"
-        quote = "class AppSettings(BaseSettings): pass"
-        data["segments"][24]["text"] = quote
-        self.analyze.side_effect = analyze_segments
-        self.research.collect.side_effect = lambda _segments, seeds, **_context: [
-            make_record(item, "fetched") for item in seeds
-        ]
-
-        def model(_base, _key, _name, _prompt, request, **_options):
-            if "findings" in request:
-                finding_id = request["findings"][0]["id"]
-                source_url = request["findings"][0]["evidenceUrl"]
-                source = next(item for item in request["evidence"] if item["url"] == source_url)
-                return {"verdicts": [{"findingId": finding_id, "verdict": "confirmed",
-                                      "fragmentIds": [source["fragments"][0]["id"]],
-                                      "actual": "from pydantic import BaseSettings",
-                                      "expected": "from pydantic_settings"}]}
-            if len(request["segments"]) > 1:
-                return {"findings": []}
-            self.assertIn("from pydantic import BaseSettings", request["articleContext"])
-            evidence = request["evidence"][0]
-            self.assertIn("basesettings-has-moved", evidence["url"])
-            return {"findings": [finding("24").model_dump(mode="json") | {
-                "quote": quote,
-                "evidenceUrl": evidence["url"],
-            }]}
-
-        self.classify.side_effect = model
-        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": ""}):
-            state = self.start(data)
-        self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
-        self.assertEqual([row["quote"] for row in state["findings"]], [quote])
-
     def test_long_article_uses_length_and_continues_after_a_failed_window(self):
         article = "a" * 16010 + "\n\n" + "b" * 16010 + "\n\n" + "c" * 20000
         self.classify.side_effect = [
@@ -334,7 +159,7 @@ class CheckTests(unittest.TestCase):
             TimeoutError("provider timed out"),
             {"isTutorial": True, "suspects": []},
         ]
-        state = self.start_text({**payload(0), "text": article, "automatic": False})
+        state = self.start({**payload(0), "text": article, "automatic": False})
         self.assertEqual((state["phase"], state["checked"], state["total"]), ("completed", 2, 3))
         self.assertTrue(state["incomplete"])
         self.assertIn("部分正文", state["message"])
@@ -355,42 +180,43 @@ class CheckTests(unittest.TestCase):
         def classify(*args, **kwargs):
             entered.set()
             release.wait(2)
-            return {"isTutorial": True}
+            return {"isTutorial": True, "suspects": [{"quote": "print(1)", "question": "version change"}]}
         self.classify.side_effect = classify
         with ThreadPoolExecutor(max_workers=2) as executor, patch.object(self.manager, "_executor", executor):
             try:
-                first = self.start(payload())
+                first = self.start(payload(), wait=False)
                 self.assertTrue(entered.wait(2))
-                self.assertEqual(first["id"], self.start(payload())["id"])
+                self.assertEqual(first["id"], self.start(payload(), wait=False)["id"])
                 self.assertEqual(self.client.delete("/api/checks/" + first["id"]).json()["phase"], "stopped")
             finally:
                 release.set()
-        self.analyze.assert_not_called()
+        self.search.assert_not_called()
 
-    def test_poll_and_stop_do_not_publish_unreviewed_batches(self):
+    def test_stop_during_review_discards_late_findings(self):
         entered, release = Event(), Event()
-        def analyze(request, **_context):
-            if request.segments[0].id == "0":
-                return AnalysisResponse(findings=[finding("0")])
+        source = Evidence(url="https://www.selenium.dev/releases/4.3", excerpt="The legacy locator was removed.")
+        self.search.return_value = [source]
+        def model(_base, _key, _name, _prompt, data, **kwargs):
+            if "candidates" not in data:
+                return {"isTutorial": True, "suspects": [{"quote": "print(1)", "question": "version"}]}
             entered.set()
             release.wait(2)
-            return AnalysisResponse(findings=[finding("24")])
-        self.analyze.side_effect = analyze
-        with ThreadPoolExecutor(max_workers=2) as executor, patch.object(self.manager, "_executor", executor):
+            return {"findings": [{"candidate": 0, "sourceId": make_record(source, "search").id,
+                                  "summary": "变化", "affectedVersions": "2+", "suggestion": "改法"}],
+                    "insufficientEvidence": False}
+        self.classify.side_effect = model
+        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": "fixture"}), \
+             ThreadPoolExecutor(max_workers=2) as executor, patch.object(self.manager, "_executor", executor):
             try:
-                state = self.start(payload(49, automatic=False))
+                state = self.start(payload(automatic=False), wait=False)
                 self.assertTrue(entered.wait(2))
                 running = self.client.get("/api/checks/" + state["id"]).json()
-                self.assertEqual((running["phase"], running["checked"]), ("checking", 24))
-                self.assertEqual((running["findings"], running["unverifiedVersionFindings"]), ([], []))
+                self.assertEqual((running["phase"], running["findings"]), ("checking", []))
                 stopped = self.client.delete("/api/checks/" + state["id"]).json()
-                self.assertEqual((stopped["phase"], stopped["checked"]), ("stopped", 24))
-                self.assertEqual((stopped["findings"], stopped["unverifiedVersionFindings"]), ([], []))
+                self.assertEqual((stopped["phase"], stopped["findings"]), ("stopped", []))
             finally:
                 release.set()
-        final = self.client.get("/api/checks/" + state["id"]).json()
-        self.assertEqual(final, stopped)
-        self.assertEqual(self.analyze.call_count, 2)
+        self.assertEqual(self.client.get("/api/checks/" + state["id"]).json(), stopped)
 
     def test_input_validation(self):
         invalid = [payload(sourceUrl="https://example.com/p/123"), payload(title="x" * 501),
@@ -403,7 +229,7 @@ class CheckTests(unittest.TestCase):
 
     def test_expiry_capacity_and_failed_retry(self):
         with patch.object(self.manager, "_ttl", -1):
-            state = self.start(payload())
+            state = self.start(payload(), wait=False)
             self.assertEqual(self.client.get("/api/checks/" + state["id"]).status_code, 404)
         with patch.object(self.manager, "_capacity", 1):
             first = self.start(payload())
@@ -416,7 +242,7 @@ class CheckTests(unittest.TestCase):
 
     def test_running_capacity_stays_bounded_after_stop(self):
         with patch.object(self.manager, "_capacity", 1), patch.object(self.manager._executor, "submit"):
-            state = self.start(payload())
+            state = self.start(payload(), wait=False)
             self.client.delete("/api/checks/" + state["id"])
             response = self.client.post("/api/checks", json=payload(text="different"))
             self.assertEqual(response.status_code, 429)
@@ -430,7 +256,7 @@ class CheckTests(unittest.TestCase):
                 self.assertEqual(state["phase"], "failed")
                 self.assertIn(message, state["message"])
                 self.assertNotIn("fixture secret", state["message"])
-        self.analyze.assert_not_called()
+        self.search.assert_not_called()
 
 
 class CheckLifecycleTests(unittest.TestCase):
@@ -460,16 +286,16 @@ class CheckLifecycleTests(unittest.TestCase):
     def test_close_stops_running_jobs_cancels_queue_and_releases_executor(self):
         manager = checks.CheckManager(max_workers=1)
         entered, release, closing = Event(), Event(), Event()
-        def classify(request):
+        def classify(*args, **kwargs):
             entered.set()
             release.wait(2)
-            return True
+            return checks.Scan(isTutorial=True, suspects=[])
         original_shutdown = manager._executor.shutdown
         def shutdown(**kwargs):
             closing.set()
             return original_shutdown(**kwargs)
-        with patch.object(checks, "_is_tutorial", side_effect=classify) as classifier, \
-             patch.object(workflow, "analyze_segments") as analyze, \
+        with patch.object(llm, "model_settings", return_value=("base", "key", "model")), \
+             patch.object(llm, "model_response", side_effect=classify) as classifier, \
              patch.object(manager._executor, "shutdown", side_effect=shutdown) as close_pool:
             with ThreadPoolExecutor(max_workers=1) as closer:
                 try:
@@ -489,7 +315,6 @@ class CheckLifecycleTests(unittest.TestCase):
             manager.close()
             close_pool.assert_called_once_with(wait=True, cancel_futures=True)
             self.assertEqual(classifier.call_count, 1)
-            analyze.assert_not_called()
             self.assertFalse(manager._pending)
         with self.assertRaises(RuntimeError):
             manager._executor.submit(lambda: None)
