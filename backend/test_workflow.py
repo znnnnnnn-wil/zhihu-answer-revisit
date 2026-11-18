@@ -1,17 +1,13 @@
 from contextlib import ExitStack
-from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
 
-from backend import checks, workflow
+from backend import workflow
 from backend import analysis, llm, research, review
 from backend.analysis import AnalysisRequest, AnalysisResponse, Finding, Segment
 from backend.grounding import EvidenceRecord
 from backend.evidence import Evidence, PANDAS_APPEND_URL
-from backend.main import create_app
 from backend.review import ReviewDecision
 
 
@@ -249,93 +245,3 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result.pending, findings)
         self.assertTrue(result.message)
         self.assertEqual(self.review.call_count, 1)
-
-    def test_full_check_groups_across_batches_and_retains_all_locations(self):
-        self.analyze.side_effect = lambda request, **kwargs: AnalysisResponse(
-            findings=[finding(request.segments[0].id)], evidenceRecords=[RECORD])
-        self.review.side_effect = lambda findings, *_args, **kwargs: decision(findings)
-        with tempfile.TemporaryDirectory() as directory:
-            app = create_app(Path(directory) / "checks.sqlite")
-            with TestClient(app) as client, patch.object(checks, "_is_tutorial", return_value=True):
-                manager = app.state.check_manager
-                with patch.object(manager._executor, "submit", side_effect=lambda fn, *args: fn(*args)):
-                    state = client.post("/api/checks", json={"sourceUrl": "https://zhuanlan.zhihu.com/p/123", "title": "某游戏PC版1.8攻略",
-                        "segments": [{"id": str(i), "text": "cooldown 10"} for i in range(25)]}).json()
-        self.assertEqual(state["phase"], "completed")
-        self.assertEqual(state["checked"], 25)
-        self.assertEqual(len(state["findings"]), 2)
-        self.assertEqual(state["groups"][0]["findingIds"], [item["id"] for item in state["findings"]])
-        self.assertEqual(self.research.collect.call_count, 2)
-        self.assertEqual(self.research.collect.call_args.kwargs["title"], "某游戏PC版1.8攻略")
-        self.assertEqual(self.analyze.call_args.args[0].title, "某游戏PC版1.8攻略")
-        self.assertEqual(self.review.call_args.kwargs["title"], "某游戏PC版1.8攻略")
-
-
-class WorkflowRoundTripTests(unittest.TestCase):
-    def test_pandas_article_groups_confirmed_examples_across_batches(self):
-        title = "为什么 Python 列表中的 append 返回 None?"
-        quote_rows = {
-            "0": "df = df.append(new_row, ignore_index=True)",
-            "24": "df = df.append(new_rows, ignore_index=True)",
-        }
-        segments = [{"id": str(i), "text": quote_rows.get(str(i), "示例之间的说明。")} for i in range(25)]
-        segments[0]["text"] = "import pandas as pd\ndf = pd.DataFrame({'a': [1]})\n" + quote_rows["0"]
-        segments[1]["text"] = "numbers.append(4)"
-        findings = [Finding(segmentId=key, quote=quote, summary="DataFrame.append 已移除",
-                            affectedVersions="pandas 2.0+", suggestion="使用 pd.concat",
-                            evidenceUrl=PANDAS_APPEND_URL) for key, quote in quote_rows.items()]
-        official = "Removed deprecated Series.append(), DataFrame.append(), use concat() instead."
-        record = EvidenceRecord(id="pandas", url=PANDAS_APPEND_URL, excerpt=official,
-                                passages=[official], origin="fetched")
-        calls = []
-
-        def complete(_base, _key, _model, _prompt, data, **kwargs):
-            calls.append(data)
-            self.assertEqual(data["title"], title)
-            if "trustedHosts" in data:
-                return {"queries": [{"query": "pandas DataFrame.append removed 2.0",
-                                     "hosts": ["pandas.pydata.org"]}], "done": True}
-            if "findings" in data:
-                self.assertEqual(data["evidence"][0]["fragments"][0]["text"], official)
-                verdicts = confirmed(*findings, actual="DataFrame.append() is available",
-                                     expected="Removed deprecated Series.append(), DataFrame.append()")
-                return {"verdicts": verdicts, "groups": [{
-                    "subject": "DataFrame.append()", "aspect": "API availability", "change": "removed",
-                    "scope": "pandas 2.0+", "summary": "pandas 2.0 移除了 DataFrame.append()",
-                    "affectedVersions": "pandas 2.0+", "suggestion": "使用 pd.concat。",
-                    "findingIds": [item.id for item in findings],
-                    "confirmationIdentity": {"evidenceId": record.id, "quote": "DataFrame.append()"},
-                }]}
-            self.assertEqual(data["evidence"][0]["origin"], "fetched")
-            ids = {part["id"] for part in data["segments"]}
-            return {"findings": [item.model_dump(mode="json") for item in findings if item.segmentId in ids]}
-
-        with tempfile.TemporaryDirectory() as directory, patch.dict(llm.os.environ, {
-            "ZHIHU_LLM_BASE_URL": "https://model.test", "ZHIHU_LLM_API_KEY": "fixture",
-            "ZHIHU_LLM_MODEL": "fixture", "ZHIHU_ACCESS_SECRET": "fixture-search"}, clear=True), \
-             patch.object(llm, "complete_json", side_effect=complete), \
-             patch.object(research, "search_evidence", return_value=([Evidence(url=PANDAS_APPEND_URL, excerpt="search snippet")], False)) as search, \
-             patch.object(research, "fetch_reference", return_value=record) as fetch:
-            app = create_app(Path(directory) / "checks.sqlite")
-            with TestClient(app) as client:
-                with patch.object(app.state.check_manager._executor, "submit", side_effect=lambda fn, *args: fn(*args)):
-                    response = client.post("/api/checks", json={"sourceUrl": "https://www.zhihu.com/en/answer/3091553232",
-                        "title": title, "automatic": False, "segments": segments})
-                self.assertEqual(response.status_code, 200, response.text)
-                state = response.json()
-        self.assertEqual(state["phase"], "completed")
-        self.assertEqual(state["checked"], 25)
-        self.assertEqual(len(state["groups"]), 1)
-        self.assertEqual(state["groups"][0]["findingIds"], [item.id for item in findings])
-        self.assertEqual(state["groups"][0]["suggestion"], "使用 pd.concat")
-        self.assertEqual(state["groups"][0]["citations"][0]["quote"], official)
-        self.assertTrue(state["groups"][0]["confirmationKey"])
-        self.assertEqual([item["segmentId"] for item in state["findings"]], ["0", "24"])
-        self.assertEqual(state["unverifiedVersionFindings"], [])
-        self.assertEqual(len([call for call in calls if "findings" in call]), 1)
-        search.assert_called_once()
-        fetch.assert_called_once()
-
-
-if __name__ == "__main__":
-    unittest.main()

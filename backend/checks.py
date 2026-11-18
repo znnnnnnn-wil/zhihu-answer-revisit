@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import logging
+import os
 from threading import RLock
 from time import monotonic
 from typing import Annotated, Literal
@@ -15,15 +17,21 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from . import llm
 from .analysis import AnalysisRequest, Finding, Segment
+from .article_check import (SCAN_PROMPT, Scan, article_windows, collect_sources, materialize_review,
+                            original_position, review_window)
 from .evidence import Evidence, article_library_context
 from .source import ZhihuSource
 from .grounding import IssueGroup
 from .workflow import ArticleWorkflow
 
 
+logger = logging.getLogger(__name__)
+
+
 class CheckRequest(ZhihuSource):
     title: str = Field(default="", max_length=500)
-    segments: list[Segment] = Field(min_length=1, max_length=1000)
+    text: str | None = Field(default=None, min_length=1, max_length=100000)
+    segments: list[Segment] = Field(default_factory=list, max_length=1000)
     automatic: bool = True
     errorReport: str | None = Field(default=None, max_length=2000)
     targetEnvironment: str | None = Field(default=None, max_length=500)
@@ -32,6 +40,12 @@ class CheckRequest(ZhihuSource):
 
     @model_validator(mode="after")
     def validate_content(self):
+        if self.text is not None:
+            if not self.text.strip() or self.segments:
+                raise ValueError("请传入有效正文，正文与旧版片段只能传一种。")
+            return self
+        if not self.segments:
+            raise ValueError("请传入有效正文。")
         if any(not segment.text.strip() for segment in self.segments):
             raise ValueError("请传入有效的正文片段。")
         if len({segment.id for segment in self.segments}) != len(self.segments):
@@ -39,6 +53,10 @@ class CheckRequest(ZhihuSource):
         if sum(len(segment.text) for segment in self.segments) > 100000:
             raise ValueError("文章总长度不能超过 100000 字符。")
         return self
+
+    @property
+    def article(self) -> str:
+        return self.text if self.text is not None else "\n\n".join(segment.text for segment in self.segments)
 
 
 Phase = Literal["classifying", "checking", "completed", "skipped", "failed", "stopped"]
@@ -53,6 +71,7 @@ class CheckState(BaseModel):
     unverifiedVersionFindings: list[Finding] = Field(default_factory=list)
     reviewMessage: str | None = None
     insufficientEvidence: bool = False
+    incomplete: bool = False
     checked: int = 0
     total: int
 
@@ -77,6 +96,19 @@ def _key(request: CheckRequest, owner: str | None) -> str:
     parts = urlsplit(str(request.sourceUrl))
     payload["sourceUrl"] = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
     return sha256(json.dumps([owner, payload], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _locate(request: CheckRequest, body: str, position: int, quote: str) -> tuple[str, int | None] | None:
+    if request.text is not None:
+        # DOM offsets count UTF-16 code units. Python string indices count code points.
+        return "article", len(body[:position].encode("utf-16-le", errors="surrogatepass")) // 2
+    start = 0
+    for segment in request.segments:
+        end = start + len(segment.text)
+        if start <= position and position + len(quote) <= end:
+            return segment.id, None
+        start = end + 2
+    return None
 
 
 def _batches(segments: list[Segment]):
@@ -175,7 +207,8 @@ class CheckManager:
             classify = request.automatic
             state = CheckState(id=uuid4().hex, phase="classifying" if classify else "checking",
                                message="正在判断文章是否为教程…" if classify else "正在准备核查…",
-                               total=len(request.segments))
+                               total=(sum(1 for _ in article_windows(request.article))
+                                      if request.text is not None else len(request.segments)))
             self._jobs[state.id] = Job(state, request, key, monotonic())
             self._pending.add(state.id)
             try:
@@ -206,6 +239,9 @@ class CheckManager:
     def _run(self, identity: str, request: CheckRequest):
         try:
             if not self._update(identity):
+                return
+            if request.text is not None:
+                self._check_article(identity, request)
                 return
             if request.automatic:
                 tutorial = _is_tutorial(request)
@@ -256,6 +292,75 @@ class CheckManager:
         finally:
             with self._lock:
                 self._pending.discard(identity)
+
+
+    def _check_article(self, identity: str, request: CheckRequest):
+        settings = llm.model_settings()
+        reviewer = llm.review_settings(settings)
+        secret = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()
+        body = request.article
+        context = request.model_dump(include={"title", "errorReport", "targetEnvironment"}, exclude_none=True)
+        findings, failures = [], []
+        checked = 0
+        tutorial = insufficient = False
+        sources_by_question = {}
+
+        def get_sources(suspect):
+            if not self._update(identity):
+                return []
+            return collect_sources(suspect, body, request.evidence, secret, active=lambda: self._update(identity))
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for start, text in article_windows(body):
+                if not self._update(identity):
+                    return
+                window_context = {**context, "articleOpening": body[:2000]} if start else context
+                try:
+                    scan = llm.model_response(Scan, settings, SCAN_PROMPT, {**window_context, "text": text}, timeout=45)
+                    tutorial |= scan.isTutorial
+                    if not request.automatic or scan.isTutorial:
+                        candidates = []
+                        for suspect in scan.suspects:
+                            position = original_position(text, suspect)
+                            if position is None:
+                                insufficient = True
+                            else:
+                                candidates.append((suspect, position))
+                        if candidates:
+                            if not self._update(identity, phase="checking", message="正在查找资料并复核版本问题…"):
+                                return
+                            tasks = []
+                            for suspect, _ in candidates:
+                                key = (suspect.question.strip().casefold(), suspect.quote, suspect.referenceUrl)
+                                if key not in sources_by_question:
+                                    sources_by_question[key] = executor.submit(get_sources, suspect)
+                                tasks.append(sources_by_question[key])
+                            sources = [task.result() for task in tasks]
+                            if not self._update(identity):
+                                return
+                            decision = review_window(text, window_context, candidates, sources, reviewer)
+                            locate = lambda position, quote: _locate(request, body, start + position, quote)
+                            reviewed = materialize_review(decision, candidates, sources, locate)
+                            findings.extend(reviewed)
+                            insufficient |= (decision.insufficientEvidence or any(not items for items in sources)
+                                             or len(reviewed) < len(decision.findings))
+                        insufficient |= len(scan.suspects) == 12
+                except HTTPException as error:
+                    logger.warning("Article check window %s failed (%s)", start, type(error).__name__)
+                    failures.append(error)
+                    continue
+                checked += 1
+                if not self._update(identity, checked=checked):
+                    return
+        if failures and checked == 0:
+            raise failures[0]
+        if request.automatic and not tutorial and not failures and not request.omittedCharacters:
+            self._update(identity, phase="skipped", message="未识别为软件技术教程，已跳过自动检查。")
+            return
+        incomplete = bool(failures or request.omittedCharacters)
+        message = "部分正文未完成检查。" if incomplete else "版本检查已完成。"
+        self._update(identity, phase="completed", message=message, findings=findings,
+                     insufficientEvidence=insufficient, incomplete=incomplete)
 
 
 router = APIRouter(prefix="/api/checks")

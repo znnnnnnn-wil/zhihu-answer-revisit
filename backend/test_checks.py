@@ -10,8 +10,9 @@ from urllib.error import HTTPError
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from backend import checks, llm, workflow
+from backend import article_check, checks, llm, workflow
 from backend.analysis import AnalysisResponse, Finding, analyze_segments
+from backend.evidence import Evidence
 from backend.grounding import EvidenceRecord, make_record
 from backend.main import create_app
 
@@ -48,6 +49,59 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("no-store", response.headers["cache-control"])
         return response.json()
+
+    def start_text(self, data):
+        from time import monotonic, sleep
+
+        with ThreadPoolExecutor(max_workers=1) as executor, patch.object(self.manager, "_executor", executor):
+            state = self.start(data)
+            deadline = monotonic() + 3
+            while state["phase"] not in checks.FINISHED and monotonic() < deadline:
+                sleep(0.005)
+                state = self.client.get("/api/checks/" + state["id"]).json()
+            self.assertIn(state["phase"], checks.FINISHED)
+            return state
+
+    def test_open_sources_review_model_and_utf16_location(self):
+        quote = "driver.find_element_by_id('submit')"
+        body = "🐍 Selenium 安装教程\n\n" + quote + "\n\nresult_list.append(combined)"
+        source = Evidence(url="https://www.selenium.dev/releases/4.3", excerpt="Older locator methods were removed.")
+        search = patch.object(article_check, "search_one", return_value=[source])
+        fetch = patch.object(article_check, "fetch_reference", return_value=None)
+        self.search = search.start()
+        self.fetch = fetch.start()
+        self.addCleanup(search.stop)
+        self.addCleanup(fetch.stop)
+        verdict = {"candidate": 0, "sourceId": make_record(source, "search").id,
+                   "summary": "旧元素定位方法已移除", "affectedVersions": "Selenium 4.3+",
+                   "suggestion": "使用 driver.find_element(By.ID, 'submit')，导入 By。"}
+        self.classify.side_effect = [
+            {"isTutorial": True, "suspects": [{"quote": quote, "question": "Selenium find_element_by_id removed version"}]},
+            {"findings": [verdict], "insufficientEvidence": False},
+        ]
+        with patch.dict(llm.os.environ, {"ZHIHU_REVIEW_LLM_MODEL": "reviewer", "ZHIHU_ACCESS_SECRET": "fixture"}):
+            state = self.start_text({**payload(0), "text": body})
+        self.assertEqual(state["phase"], "completed")
+        self.assertEqual(state["groups"], [])
+        self.assertEqual(len(state["findings"]), 1)
+        finding = state["findings"][0]
+        self.assertEqual((finding["quote"], finding["offset"]), (quote, body.index(quote) + 1))
+        self.assertEqual(finding["evidenceUrl"], str(source.url))
+        self.assertEqual([call.args[2] for call in self.classify.call_args_list], ["fixture", "reviewer"])
+        self.assertEqual(self.classify.call_args.args[4]["text"], body)
+        self.assertTrue(self.search.call_args.kwargs["open_search"])
+        self.assertTrue(self.fetch.call_args.kwargs["public"])
+
+    def test_missing_or_invented_source_does_not_create_marker(self):
+        self.classify.side_effect = [
+            {"isTutorial": True, "suspects": [{"quote": "print(1)", "question": "version boundary"}]},
+            {"findings": [{"candidate": 0, "sourceId": "unavailable", "summary": "变化",
+                           "affectedVersions": "2.0", "suggestion": "升级改法"}], "insufficientEvidence": False},
+        ]
+        state = self.start_text({**payload(0), "text": "print(1)", "automatic": False})
+        self.assertEqual(state["phase"], "completed")
+        self.assertTrue(state["insufficientEvidence"])
+        self.assertEqual(state["findings"], [])
 
     def test_non_tutorial_and_strict_decision(self):
         for decision, phase in ((False, "skipped"), ("false", "failed")):
@@ -272,6 +326,20 @@ class CheckTests(unittest.TestCase):
             state = self.start(data)
         self.assertEqual((state["phase"], state["checked"]), ("completed", 25))
         self.assertEqual([row["quote"] for row in state["findings"]], [quote])
+
+    def test_long_article_uses_length_and_continues_after_a_failed_window(self):
+        article = "a" * 16010 + "\n\n" + "b" * 16010 + "\n\n" + "c" * 20000
+        self.classify.side_effect = [
+            {"isTutorial": True, "suspects": []},
+            TimeoutError("provider timed out"),
+            {"isTutorial": True, "suspects": []},
+        ]
+        state = self.start_text({**payload(0), "text": article, "automatic": False})
+        self.assertEqual((state["phase"], state["checked"], state["total"]), ("completed", 2, 3))
+        self.assertTrue(state["incomplete"])
+        self.assertIn("部分正文", state["message"])
+        self.assertEqual("".join(call.args[4]["text"] for call in self.classify.call_args_list), article)
+        self.assertTrue(all(len(call.args[4]["text"]) <= 32000 for call in self.classify.call_args_list))
 
     def test_owner_scopes_automatic_reuse_and_validates_header(self):
         first = self.start(payload(), "a" * 32)
