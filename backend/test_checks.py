@@ -83,7 +83,7 @@ class CheckTests(unittest.TestCase):
         body = "🐍 Selenium 安装教程\n\n" + quote + "\n\nresult_list.append(combined)"
         source = Evidence(url="https://www.selenium.dev/releases/4.3", excerpt="Older locator methods were removed.")
         self.search.return_value = [source]
-        verdict = {"candidate": 0, "sourceId": make_record(source, "search").id,
+        verdict = {"candidate": 0, "needsUpdate": True, "sourceId": make_record(source, "search").id,
                    "summary": "旧元素定位方法已移除", "affectedVersions": "Selenium 4.3+",
                    "suggestion": "使用 driver.find_element(By.ID, 'submit')，导入 By。"}
         self.classify.side_effect = [
@@ -106,7 +106,7 @@ class CheckTests(unittest.TestCase):
     def test_missing_or_invented_source_does_not_create_marker(self):
         self.classify.side_effect = [
             {"isTutorial": True, "suspects": [{"quote": "print(1)", "question": "version boundary"}]},
-            {"findings": [{"candidate": 0, "sourceId": "unavailable", "summary": "变化",
+            {"findings": [{"candidate": 0, "needsUpdate": True, "sourceId": "unavailable", "summary": "变化",
                            "affectedVersions": "2.0", "suggestion": "升级改法"}], "insufficientEvidence": False},
         ]
         state = self.start(payload(automatic=False))
@@ -133,7 +133,7 @@ class CheckTests(unittest.TestCase):
                     {"quote": old, "context": "旧示例二\n" + old, "question": "pandas append removed"},
                 ]}
             self.assertEqual([row["quote"] for row in data["candidates"]], [old, ordinary, old])
-            return {"findings": [{"candidate": index, "sourceId": make_record(source, "search").id,
+            return {"findings": [{"candidate": index, "needsUpdate": True, "sourceId": make_record(source, "search").id,
                                   "summary": "DataFrame.append 已移除", "affectedVersions": "pandas 2.0+",
                                   "suggestion": "改用 pd.concat"} for index in (0, 2)], "insufficientEvidence": False}
         self.classify.side_effect = model
@@ -144,6 +144,32 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(state["groups"], [])
         self.assertEqual(self.classify.call_count, 2)
         self.assertEqual(self.search.call_count, 2)
+
+    def test_only_explicit_update_becomes_a_finding(self):
+        old = "df.loc[:5].append(df.loc[10]).append(df.loc[15:30:2])"
+        valid = "df.loc[pd.Series([False, True, False], index=['viper', 'sidewinder', 'cobra'])]"
+        source = Evidence(url="https://pandas.pydata.org/docs/whatsnew/v2.0.0.html", excerpt="DataFrame.append was removed.")
+        self.search.return_value = [source]
+        source_id = make_record(source, "search").id
+        self.classify.side_effect = [
+            {"isTutorial": True, "suspects": [
+                {"quote": old, "question": "pandas append removed"},
+                {"quote": valid, "question": "pandas loc alignable boolean series"},
+            ]},
+            {"findings": [
+                {"candidate": 0, "needsUpdate": True, "sourceId": source_id, "summary": "DataFrame.append 已移除",
+                 "affectedVersions": "pandas 2.0+", "suggestion": "改用 pd.concat"},
+                {"candidate": 1, "needsUpdate": False, "sourceId": source_id, "summary": "原用法有效，跳过",
+                 "affectedVersions": "n/a", "suggestion": "无需改动"},
+                {"candidate": 1, "needsUpdate": "true"},
+                {"candidate": 1},
+            ], "insufficientEvidence": False},
+        ]
+        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": "fixture"}):
+            state = self.start(payload(text=f"{old}\n\n{valid}", automatic=False))
+        self.assertEqual(state["phase"], "completed")
+        self.assertEqual([finding["quote"] for finding in state["findings"]], [old])
+        self.assertFalse(state["insufficientEvidence"])
 
     def test_automatic_reuses_query_variants_but_not_changed_content(self):
         first = self.start(payload())
@@ -201,7 +227,7 @@ class CheckTests(unittest.TestCase):
                 return {"isTutorial": True, "suspects": [{"quote": "print(1)", "question": "version"}]}
             entered.set()
             release.wait(2)
-            return {"findings": [{"candidate": 0, "sourceId": make_record(source, "search").id,
+            return {"findings": [{"candidate": 0, "needsUpdate": True, "sourceId": make_record(source, "search").id,
                                   "summary": "变化", "affectedVersions": "2+", "suggestion": "改法"}],
                     "insufficientEvidence": False}
         self.classify.side_effect = model
