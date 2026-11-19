@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { A, B, correction, finding, url, flush, harness, load, view } from './helpers/runtime.mjs';
+import { A, B, correction, finding, url, flush, harness, load, legacyPanel, view } from './helpers/runtime.mjs';
 
 const { findingCards } = load('src/sidepanel/finding-groups.ts');
 const first = { ...finding, id: 'F1' };
@@ -52,7 +52,7 @@ test('旧服务和无效、冲突的分组回退独立卡片，不丢失原文',
   assert.equal(findingCards([first, { ...second, id: 'F1' }], [group]).length, 2);
 });
 
-test('侧栏读取分组、分别定位成员，切换服务和旧服务响应会清除旧分组', async () => {
+test('旧分组响应仍可逐处定位，切换服务会清除旧提醒', async () => {
   const h = harness();
   const original = h.browser.tabs.sendMessage;
   const located = [];
@@ -63,27 +63,27 @@ test('侧栏读取分组、分别定位成员，切换服务和旧服务响应�
     return original(tab, message);
   };
   const panel = await view('entrypoints/sidepanel/App.vue', h);
-  assert.equal(panel.visibleFindingCards.value.length, 2);
-  assert.equal(panel.checkStatus.value, '有 2 个问题可能需要更新，涉及 3 处原文。');
-  await panel.locateFinding(panel.visibleFindingCards.value[0].members[1].item);
+  assert.equal(panel.findings.value.length, 3);
+  assert.equal(panel.checkStatus.value, '有 3 处内容可能需要更新。');
+  await panel.locateFinding(panel.findings.value[1]);
   assert.equal(located[0].segmentId, 'two');
   assert.equal(located[0].quote, second.quote);
   state = { ...state, groups: undefined };
   await panel.readCheck();
-  assert.equal(panel.visibleFindingCards.value.length, 3);
+  assert.equal(panel.findings.value.length, 3);
   state = { ...state, groups: [{ ...group, findingIds: ['F1', 'missing'] }],
     reviewMessage: '复核未完成，保留逐处提醒。' };
   await panel.readCheck();
-  assert.equal(panel.visibleFindingCards.value.length, 3);
-  assert.equal(panel.checkStatus.value, '有 3 处内容可能需要更新。复核未完成，保留逐处提醒。');
+  assert.equal(panel.findings.value.length, 3);
+  assert.equal(panel.checkStatus.value, '有 3 处内容可能需要更新。');
   state = { ...state, phase: 'stopped' };
   await panel.readCheck();
-  assert.equal(panel.checkStatus.value, '已停止检查，保留已找到的版本提醒。复核未完成，保留逐处提醒。');
+  assert.equal(panel.checkStatus.value, '已停止检查，保留已找到的版本提醒。');
   state = { ...state, groups: [group] };
   await panel.readCheck();
   h.change(B);
   await flush();
-  assert.equal(panel.visibleFindingCards.value.length, 0);
+  assert.equal(panel.findings.value.length, 0);
 });
 
 test('同一原文的另一个问题在共享后仍保留', async () => {
@@ -100,7 +100,7 @@ test('同一原文的另一个问题在共享后仍保留', async () => {
     if (message.type === 'refresh-corrections') throw new Error('page disconnected');
     return send(tab, message);
   })(h.browser.tabs.sendMessage);
-  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  const panel = await legacyPanel(h, 'use-corrections', 'useCorrections');
   await panel.share(0, first);
   assert.equal(panel.sharedFindings.value.has(0), true);
   assert.equal(panel.sharedFindings.value.has(1), false);

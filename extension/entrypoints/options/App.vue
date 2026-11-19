@@ -41,7 +41,7 @@ async function save() {
     if (!granted) { status.value = '未获得站点访问权限，原设置已保留。'; return; }
     await browser.storage.local.set({ [BACKEND_URL_KEY]: url });
     address.value = url;
-    status.value = '已保存。已打开的知乎页面将重新加载勘误，可在侧栏检查连接。';
+    status.value = '已保存。可在知乎页面的侧栏重新检查。';
   } catch (error) {
     status.value = error instanceof Error ? error.message : '保存失败，请重试。';
   } finally { busy.value = false; }
@@ -52,11 +52,10 @@ async function save() {
   <main>
     <span class="brand">回</span>
     <h1>服务设置</h1>
-    <p>连接同一服务的读者可以查看彼此共享的勘误。</p>
     <form @submit.prevent="save">
       <label for="address">勘误服务地址</label>
       <input id="address" v-model="address" type="url" required maxlength="2048" :disabled="busy || !ready" spellcheck="false" placeholder="https://api.example.com">
-      <p class="hint">支持 HTTPS 云端地址及本机 HTTP 地址。保存时会申请该站点的访问权限；检查教程时，正文片段和报错会发送到此服务。</p>
+      <p class="hint">支持 HTTPS 云端地址及本机 HTTP 地址。保存时会申请该站点的访问权限。检查发送教程正文，诊断发送选中的原文和报错。</p>
       <div class="actions">
         <button type="submit" :disabled="busy || !ready">{{ busy ? '正在保存…' : '保存地址' }}</button>
         <button type="button" class="secondary" :disabled="busy || !ready" @click="address = DEFAULT_BACKEND_URL; status = '已填入本机地址，点击保存后生效。'">填入本机地址</button>
@@ -64,7 +63,7 @@ async function save() {
       <p v-if="status" class="status" role="status">{{ status }}</p>
     </form>
     <label class="auto-check"><input type="checkbox" :checked="autoCheck" :disabled="!ready" @change="saveAutoCheck"> 自动检查知乎教程</label>
-    <p class="hint">开启后，打开文章时会向勘误服务发送正文片段，用于判断是否为教程。关闭后仍可手动检查。</p>
+    <p class="hint">打开知乎文章或回答时自动检查。关闭后仍可手动检查。</p>
   </main>
 </template>
 

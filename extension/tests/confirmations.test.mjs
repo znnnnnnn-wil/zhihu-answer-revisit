@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { A, B, finding, url, defer, flush, harness, load, view } from './helpers/runtime.mjs';
+import { A, B, finding, url, defer, flush, harness, load, legacyPanel } from './helpers/runtime.mjs';
 
 function fixture() {
   const h = harness();
@@ -28,7 +28,7 @@ test('问题卡读取确认数，重复点击只保存一次，撤回后计数�
     }
     return { corrections: [] };
   };
-  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  const panel = await legacyPanel(h, 'use-confirmations', 'useConfirmations');
   assert.equal(panel.confirmations.value[target.id].count, 2);
   const first = panel.toggleConfirmation(target.id);
   await panel.toggleConfirmation(target.id);
@@ -38,8 +38,7 @@ test('问题卡读取确认数，重复点击只保存一次，撤回后计数�
   await first;
   assert.equal(panel.confirmations.value[target.id].count, 3);
   assert.equal(panel.confirmations.value[target.id].confirmed, true);
-  assert.equal(panel.confirmationCards.value.length, 1);
-  assert.equal(panel.confirmationCards.value[0].members.length, 2);
+  assert.equal(panel.findings.value.length, 2);
   await panel.toggleConfirmation(target.id);
   assert.equal(panel.confirmations.value[target.id].confirmed, false);
   assert.equal(panel.confirmations.value[target.id].count, 2);
@@ -54,7 +53,7 @@ test('换任务时清除写入锁并忽略旧任务晚到结果，写入失败�
     if (message.type === 'confirmation-set') return pending.promise;
     return { corrections: [] };
   };
-  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  const panel = await legacyPanel(h, 'use-confirmations', 'useConfirmations');
   const writing = panel.toggleConfirmation('group:G1');
   setState({ id: 'new' });
   await panel.readCheck();
@@ -79,7 +78,7 @@ test('切换服务时丢弃旧确认读取，后续页面刷新会重新读取�
       ? pending.promise : { targets: [{ id: 'group:G1', count: 9, confirmed: false }] };
     return { corrections: [] };
   };
-  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  const panel = await legacyPanel(h, 'use-confirmations', 'useConfirmations');
   h.change(B);
   await flush();
   pending.resolve({ targets: [{ id: 'group:G1', count: 1, confirmed: true }] });
