@@ -68,3 +68,26 @@ test('无法核实的版本候选不生成标记，也不作为提醒定位', as
   assert.equal(page.locatedTargets.length, 0);
   assert.equal(page.renders.at(-1).length, 0);
 });
+
+test('相同引文按全文偏移定位到各自的正文块', async () => {
+  const h = harness();
+  h.store[config.AUTO_CHECK_KEY] = false;
+  const blocks = ['开头 🐍', finding.quote, finding.quote];
+  const first = blocks[0].length + 2;
+  const offsets = [first, first + blocks[1].length + 2];
+  h.browser.runtime.sendMessage = async () => ({
+    id: 'check', phase: 'completed',
+    findings: offsets.map(offset => ({ ...finding, segmentId: 'article', offset })),
+  });
+  const page = contentHarness(h, blocks);
+  await flush();
+  page.send({ type: 'start-check', url, serviceUrl: A, context: {} });
+  await flush();
+  assert.equal(page.renders.at(-1).length, 2);
+  for (const offset of offsets) {
+    const { located } = page.send({ type: 'locate-finding', url, serviceUrl: A, checkId: 'check',
+      segmentId: 'article', quote: finding.quote, offset });
+    assert.equal(located, true);
+  }
+  assert.deepEqual(page.locatedTargets, [2, 3]);
+});

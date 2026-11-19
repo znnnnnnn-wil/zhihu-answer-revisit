@@ -31,6 +31,10 @@ test('侧栏概括检查结果并提示未覆盖的正文', async () => {
   await panel.readCheck();
   assert.equal(panel.checkStatus.value, '有 1 处内容可能需要更新。部分内容缺少参考资料，暂时无法判断。');
 
+  state = { ...state, insufficientEvidence: false, findings: [], unlocatedCandidates: 2 };
+  await panel.readCheck();
+  assert.equal(panel.checkStatus.value, '有 2 条疑点暂时无法定位原文。');
+
   state = { ...state, phase: 'failed', message: '模型服务额度或请求频率受限，请稍后重试。' };
   await panel.readCheck();
   assert.equal(panel.checkStatus.value, state.message);

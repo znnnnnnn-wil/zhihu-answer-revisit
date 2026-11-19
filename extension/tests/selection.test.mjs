@@ -50,6 +50,51 @@ test('事实标记使用准确标题或段落，拒绝缺失锚点和重复引�
   }
 });
 
+test('使用各自的 UTF-16 偏移在同一代码块标记重复引文', { skip: !browser }, () => {
+  const prefix = join(tmpdir(), 'zhihu-repeat-location-');
+  const directory = mkdtempSync(prefix);
+  try {
+    const fixture = join(directory, 'repeated.html');
+    writeFileSync(fixture, `<!doctype html><meta charset="utf-8">
+      <article class="Post-RichText"><pre id="code"><code>
+  🐍 first
+  <span id="first">start</span> = <span>time</span>.clock()
+  second
+  <span id="second">start</span> = <span>time</span>.clock()
+      </code></pre></article><pre id="result"></pre><script>
+      const api = ${browserModule('src/content.ts')};
+      Object.defineProperty(document, 'URL', { value: 'https://zhuanlan.zhihu.com/p/123' });
+      const [{ text, target }] = api.readContentRuns();
+      const quote = 'start = time.clock()';
+      const offsets = [text.indexOf(quote), text.lastIndexOf(quote)];
+      const findings = offsets.map((_, index) => ({ id: String(index), sourceUrl: document.URL,
+        quote, summary: 'Changed', affectedVersions: '3.8+', suggestion: 'Use perf_counter' }));
+      const positions = offsets.map((offset, index) => ({ id: String(index), target,
+        anchor: { offset, runIndex: 0 } }));
+      const marked = api.renderCorrections(findings, () => {}, positions);
+      const ranges = Array.from(CSS.highlights.get('zhihu-revisit-quote') ?? [], range =>
+        [range.startContainer.parentElement.id, range.toString()]);
+      const located = positions.map(({ anchor }) => api.locateCorrection(findings[0], target, true, anchor));
+      const shifted = { offset: offsets[0] + 1, runIndex: 0 };
+      const invalid = api.locateCorrection(findings[0], target, true, shifted);
+      document.getElementById('result').textContent = JSON.stringify({ marked, ranges, located, invalid });
+      </script>`);
+    const run = spawnSync(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-networking',
+      '--user-data-dir=' + join(directory, 'profile'), '--dump-dom', pathToFileURL(fixture).href,
+    ], { windowsHide: true, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 0, run.error?.message || run.stderr);
+    const output = run.stdout.match(/<pre id="result">(.*?)<\/pre>/s);
+    assert.ok(output, '未找到浏览器测试结果');
+    assert.deepEqual(JSON.parse(output[1]), {
+      marked: 2, ranges: [['first', 'start = time.clock()'], ['second', 'start = time.clock()']],
+      located: [true, true], invalid: false,
+    });
+  } finally {
+    assert.ok(directory.startsWith(prefix));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('真实浏览器读取跨段正文并保留代码格式', { skip: !browser }, () => {
   const contentModule = browserModule('src/content.ts');
   const css = readFileSync(new URL('../src/markers.css', import.meta.url), 'utf8');

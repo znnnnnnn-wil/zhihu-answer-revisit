@@ -17,8 +17,8 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import llm
 from .analysis import Finding, Segment
-from .article_check import (SCAN_PROMPT, Scan, article_windows, collect_sources, materialize_review,
-                            original_position, review_window)
+from .article_check import (REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, Scan, article_windows, collect_sources,
+                            materialize_review, review_candidates, review_window)
 from .evidence import Evidence
 from .source import ZhihuSource
 from .grounding import IssueGroup
@@ -68,6 +68,7 @@ class CheckState(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
     groups: list[IssueGroup] = Field(default_factory=list)
     insufficientEvidence: bool = False
+    unlocatedCandidates: int = 0
     incomplete: bool = False
     checked: int = 0
     total: int
@@ -222,7 +223,9 @@ class CheckManager:
         context = request.model_dump(include={"title", "errorReport", "targetEnvironment"}, exclude_none=True)
         findings, failures = [], []
         checked = 0
+        unlocated = 0
         tutorial = insufficient = False
+        limited = reviewed_any = False
         sources_by_question = {}
 
         def get_sources(suspect):
@@ -239,18 +242,19 @@ class CheckManager:
                     scan = llm.model_response(Scan, settings, SCAN_PROMPT, {**window_context, "text": text}, timeout=45)
                     tutorial |= scan.isTutorial
                     if not request.automatic or scan.isTutorial:
-                        candidates = []
-                        for suspect in scan.suspects:
-                            position = original_position(text, suspect)
-                            if position is None:
-                                insufficient = True
-                            else:
-                                candidates.append((suspect, position))
-                        if candidates:
+                        matches, missing, truncated = review_candidates(text, scan.suspects)
+                        limited |= truncated or len(scan.suspects) == SCAN_LIMIT
+                        locations = {(position, suspect.quote): _locate(request, body, start + position, suspect.quote)
+                                     for suspect, position in matches}
+                        candidates = [(suspect, position) for suspect, position in matches
+                                      if locations[position, suspect.quote] is not None]
+                        unlocated += missing + len(matches) - len(candidates)
+                        for begin in range(0, len(candidates), REVIEW_BATCH_SIZE):
                             if not self._update(identity, phase="checking", message="正在查找资料并复核版本问题…"):
                                 return
+                            batch = candidates[begin:begin + REVIEW_BATCH_SIZE]
                             tasks = []
-                            for suspect, _ in candidates:
+                            for suspect, _ in batch:
                                 key = (suspect.question.strip().casefold(), suspect.quote, suspect.referenceUrl)
                                 if key not in sources_by_question:
                                     sources_by_question[key] = executor.submit(get_sources, suspect)
@@ -258,13 +262,12 @@ class CheckManager:
                             sources = [task.result() for task in tasks]
                             if not self._update(identity):
                                 return
-                            decision = review_window(text, window_context, candidates, sources, reviewer)
-                            locate = lambda position, quote: _locate(request, body, start + position, quote)
-                            reviewed = materialize_review(decision, candidates, sources, locate)
+                            decision = review_window(text, window_context, batch, sources, reviewer)
+                            reviewed = materialize_review(decision, batch, sources, lambda position, quote: locations[position, quote])
                             findings.extend(reviewed)
+                            reviewed_any = True
                             insufficient |= (decision.insufficientEvidence or any(not items for items in sources)
                                              or len(reviewed) < len(decision.findings))
-                        insufficient |= len(scan.suspects) == 12
                 except HTTPException as error:
                     logger.warning("Article check window %s failed (%s)", start, type(error).__name__)
                     failures.append(error)
@@ -272,15 +275,15 @@ class CheckManager:
                 checked += 1
                 if not self._update(identity, checked=checked):
                     return
-        if failures and checked == 0:
+        if failures and checked == 0 and not reviewed_any:
             raise failures[0]
         if request.automatic and not tutorial and not failures and not request.omittedCharacters:
             self._update(identity, phase="skipped", message="未识别为软件技术教程，已跳过自动检查。")
             return
-        incomplete = bool(failures or request.omittedCharacters)
+        incomplete = bool(failures or request.omittedCharacters or limited)
         message = "部分正文未完成检查。" if incomplete else "版本检查已完成。"
         self._update(identity, phase="completed", message=message, findings=findings,
-                     insufficientEvidence=insufficient, incomplete=incomplete)
+                     insufficientEvidence=insufficient, unlocatedCandidates=unlocated, incomplete=incomplete)
 
 
 router = APIRouter(prefix="/api/checks")

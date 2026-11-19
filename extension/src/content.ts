@@ -179,6 +179,30 @@ export function readDiagnosisSelection(root: Document = document): string {
   return Array.from(boundaries).some(node => !node.matches(markerSelector) && range.intersectsNode(node)) ? '' : quote;
 }
 
+type TextSpan = { node: Text; start: number; end: number };
+
+function walkContentRuns(block: HTMLElement, onRun: (text: string, target: HTMLElement, spans: TextSpan[]) => void,
+                         { collectSpans = false, separateTables = true } = {}) {
+  const boundaries: HTMLElement[] = [];
+  let text = '';
+  let spans: TextSpan[] = [];
+  function flush() {
+    if (text.trim()) onRun(text, boundaries.at(-1) ?? block, spans);
+    text = '';
+    spans = [];
+  }
+  walkBlockText(block, (value, node) => {
+    if (collectSpans && node) spans.push({ node, start: text.length, end: text.length + value.length });
+    text += value;
+  }, element => {
+    flush();
+    if (!element) return;
+    if (boundaries.at(-1) === element) boundaries.pop();
+    else boundaries.push(element);
+  }, separateTables);
+  flush();
+}
+
 export function readContentRuns(root: Document = document): { text: string; target: HTMLElement }[] {
   const source = parseSource(root.URL);
   if (!source) return [];
@@ -186,19 +210,7 @@ export function readContentRuns(root: Document = document): { text: string; targ
   const topBlocks = blocks.filter(block => !blocks.some(other => other !== block && other.contains(block)));
   const runs: { text: string; target: HTMLElement }[] = [];
   for (const block of topBlocks) {
-    const boundaries: HTMLElement[] = [];
-    let text = '';
-    function flush() {
-      if (text.trim()) runs.push({ text: text.trim(), target: boundaries.at(-1) ?? block });
-      text = '';
-    }
-    walkBlockText(block, value => { text += value; }, element => {
-      flush();
-      if (!element) return;
-      if (boundaries.at(-1) === element) boundaries.pop();
-      else boundaries.push(element);
-    });
-    flush();
+    walkContentRuns(block, (text, target) => runs.push({ text: text.trim(), target }));
   }
   return runs;
 }
@@ -208,6 +220,7 @@ export function readContentBlocks(root: Document = document): string[] {
 }
 
 type OriginalQuote = Pick<Correction, 'sourceUrl' | 'quote'>;
+type QuoteOffset = { offset: number; runIndex: number };
 
 export function findCorrectionTarget(correction: OriginalQuote, root: Document = document,
                                      preferredTarget?: HTMLElement): HTMLElement | null {
@@ -230,16 +243,34 @@ export function findCorrectionTarget(correction: OriginalQuote, root: Document =
 }
 
 // Syntax highlighting can split a single quote across many text nodes.
-function findQuoteRange(block: HTMLElement, quote: string): Range | null {
-  type TextSpan = { node: Text; start: number; end: number };
-  const root = block.ownerDocument;
+function rangeFromSpans(root: Document, spans: TextSpan[], start: number, end: number): Range | null {
+  const first = spans.find(span => span.start <= start && start < span.end);
+  const last = spans.find(span => span.start < end && end <= span.end);
+  if (!first || !last) return null;
+  const range = root.createRange();
+  range.setStart(first.node, start - first.start);
+  range.setEnd(last.node, end - last.start);
+  return range;
+}
+
+function findQuoteRange(block: HTMLElement, quote: string, position?: QuoteOffset): Range | null {
+  if (position) {
+    let runIndex = 0;
+    let range: Range | null = null;
+    walkContentRuns(block, (text, target, spans) => {
+      if (target !== block || runIndex++ !== position.runIndex) return;
+      // Extracted runs are trimmed before their UTF-16 offsets are sent to the service.
+      const start = text.length - text.trimStart().length + position.offset;
+      if (text.startsWith(quote, start)) range = rangeFromSpans(block.ownerDocument, spans, start, start + quote.length);
+    }, { collectSpans: true });
+    return range;
+  }
+
   const needle = normalizeQuote(quote);
-  let text = '';
-  let spans: TextSpan[] = [];
   let match: Range | null = null;
   let ambiguous = false;
 
-  function finishRun() {
+  function finishRun(text: string, _target: HTMLElement, spans: TextSpan[]) {
     const folded = text.replace(/\s+/g, ' ');
     const start = folded.indexOf(needle);
     if (start !== -1) {
@@ -256,40 +287,25 @@ function findQuoteRange(block: HTMLElement, quote: string): Range | null {
           if (index < start + needle.length - 1) rawEnd += extra;
           removed += extra;
         }
-        const first = spans.find(span => span.start <= rawStart && rawStart < span.end);
-        const last = spans.find(span => span.start <= rawEnd && rawEnd < span.end);
-        if (first && last) {
-          match = root.createRange();
-          match.setStart(first.node, rawStart - first.start);
-          match.setEnd(last.node, rawEnd - last.start + 1);
-        }
+        match = rangeFromSpans(block.ownerDocument, spans, rawStart, rawEnd + 1);
       }
     }
-    text = '';
-    spans = [];
   }
 
-  function scan(separateTables: boolean) {
-    walkBlockText(block, (value, node) => {
-      if (node) spans.push({ node, start: text.length, end: text.length + value.length });
-      text += value;
-    }, element => {
-      if (element !== block) finishRun();
-    }, separateTables);
-    finishRun();
+  walkContentRuns(block, finishRun, { collectSpans: true });
+  if (!match && !ambiguous && block.tagName === 'TABLE') {
+    walkContentRuns(block, finishRun, { collectSpans: true, separateTables: false });
   }
-
-  scan(true);
-  if (!match && !ambiguous && block.tagName === 'TABLE') scan(false);
   return ambiguous ? null : match;
 }
 
-export function locateCorrection(correction: OriginalQuote, preferredTarget?: HTMLElement, exact = false): boolean {
+export function locateCorrection(correction: OriginalQuote, preferredTarget?: HTMLElement, exact = false,
+                                 position?: QuoteOffset): boolean {
   const target = findCorrectionTarget(correction, document, preferredTarget);
   if (!target) return false;
   const view = target.ownerDocument.defaultView;
   const behavior = view?.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
-  const range = findQuoteRange(target, correction.quote);
+  const range = findQuoteRange(target, correction.quote, position);
   if (exact && !range) return false;
   const line = range?.getClientRects()[0];
   if (view && line?.height) {
@@ -306,7 +322,7 @@ const fallbackClass = 'zhihu-revisit-highlight-block';
 let highlightedBlocks = new Set<HTMLElement>();
 
 export function renderCorrections(corrections: Correction[], onSelect: (item: Correction) => void,
-                                 positions: { id: string; target?: HTMLElement }[] = []): number {
+                                 positions: { id: string; target?: HTMLElement; anchor?: QuoteOffset }[] = []): number {
   const rendered = new Set<string>();
   const registry = globalThis.CSS?.highlights;
   const highlight = registry && typeof Highlight === 'function' ? new Highlight() : undefined;
@@ -318,7 +334,7 @@ export function renderCorrections(corrections: Correction[], onSelect: (item: Co
     const target = findCorrectionTarget(correction, document, position?.target);
     if (!target) continue;
 
-    const range = highlight || position ? findQuoteRange(target, correction.quote) : null;
+    const range = highlight || position ? findQuoteRange(target, correction.quote, position?.anchor) : null;
     if (position && !range) continue;
     if (highlight && range) highlight.add(range);
     else fallbackBlocks.add(target);

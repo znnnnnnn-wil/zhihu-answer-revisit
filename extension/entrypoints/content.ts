@@ -9,9 +9,12 @@ import '../src/markers.css';
 
 const markerSelector = '[data-zhihu-revisit-marker]';
 
-function extractPage(url: string, targets?: Map<string, HTMLElement>): PageContent {
+type CheckedTarget = { target: HTMLElement; runIndex: number };
+
+function extractPage(url: string, targets?: Map<string, CheckedTarget>): PageContent {
   const blocks = readContentRuns();
   const segments: PageContent['segments'] = [];
+  const runsByTarget = new Map<HTMLElement, number>();
   const totalCharacters = blocks.reduce((total, block) => total + block.text.length, 0);
   let remaining = 100000;
   let includedCharacters = 0;
@@ -25,7 +28,11 @@ function extractPage(url: string, targets?: Map<string, HTMLElement>): PageConte
     if (!text) break;
     const id = 'block-' + (segments.length + 1);
     segments.push({ id, text });
-    targets?.set(id, target);
+    if (targets) {
+      const runIndex = runsByTarget.get(target) ?? 0;
+      targets.set(id, { target, runIndex });
+      runsByTarget.set(target, runIndex + 1);
+    }
     remaining -= consumed;
     includedCharacters += text.length;
   }
@@ -54,7 +61,7 @@ export default defineContentScript({
     let automaticTimer: number | undefined;
     let disposed = false;
     let pageHidden = false;
-    let checkTargets = new Map<string, HTMLElement>();
+    let checkTargets = new Map<string, CheckedTarget>();
     let checkSegments: PageContent['segments'] = [];
     const checks = createCheckRunner(state => {
       if (disposed) return;
@@ -84,7 +91,7 @@ export default defineContentScript({
       automaticTimer = window.setTimeout(() => {
         automaticTimer = undefined;
         if (!canAutomaticallyCheck() || url !== location.href || backend !== serviceGeneration) return;
-        const targets = new Map<string, HTMLElement>();
+        const targets = new Map<string, CheckedTarget>();
         const page = extractPage(url, targets);
         if (!page.segments.length) return;
         const title = page.title.slice(0, 500);
@@ -105,14 +112,18 @@ export default defineContentScript({
       }, 1200);
     }
 
-    function checkedTarget(segmentId: string, quote: string, offset?: number | null) {
-      if (offset == null) return checkTargets.get(segmentId);
+    function checkedPosition(segmentId: string, quote: string, offset?: number | null) {
+      if (offset == null) return { target: checkTargets.get(segmentId)?.target };
       let start = 0;
       for (const segment of checkSegments) {
         const localOffset = offset - start;
         if (localOffset < 0) return;
         if (localOffset < segment.text.length) {
-          return segment.text.startsWith(quote, localOffset) ? checkTargets.get(segment.id) : undefined;
+          const location = checkTargets.get(segment.id);
+          if (location?.target && segment.text.startsWith(quote, localOffset)) {
+            return { target: location.target, anchor: { offset: localOffset, runIndex: location.runIndex } };
+          }
+          return;
         }
         start += segment.text.length + 2;
       }
@@ -121,7 +132,7 @@ export default defineContentScript({
     function render() {
       renderCorrections(findings, correction => {
         void sendRuntimeMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
-      }, findings.map(item => ({ id: item.id, target: checkedTarget(item.segmentId, item.quote, item.offset) })));
+      }, findings.map(item => ({ id: item.id, ...checkedPosition(item.segmentId, item.quote, item.offset) })));
     }
 
     async function refresh() {
@@ -209,7 +220,7 @@ export default defineContentScript({
       }
       if (message.type === 'start-check') {
         if (message.url !== location.href || message.serviceUrl !== serviceUrl) { respond({ started: false }); return; }
-        const targets = new Map<string, HTMLElement>();
+        const targets = new Map<string, CheckedTarget>();
         const page = extractPage(location.href, targets);
         if (!page.segments.length) { respond({ started: false, error: '暂未读取到正文。请展开回答后重试。' }); return; }
         automaticRun = false;
@@ -234,8 +245,9 @@ export default defineContentScript({
           && !!state && !isActiveCheck(state) && state.id === message.checkId;
         const finding = current ? state.findings.find(item => item.segmentId === message.segmentId
           && item.quote === message.quote && (item.offset ?? null) === (message.offset ?? null)) : undefined;
-        const target = finding ? checkedTarget(finding.segmentId, finding.quote, finding.offset) : undefined;
-        respond({ located: !!target && locateCorrection({ sourceUrl: message.url, quote: message.quote }, target, true) });
+        const position = finding ? checkedPosition(finding.segmentId, finding.quote, finding.offset) : undefined;
+        respond({ located: !!position?.target && locateCorrection({ sourceUrl: message.url, quote: message.quote },
+          position.target, true, position.anchor) });
       }
       if (message.type === 'refresh-corrections') {
         void refresh().then(() => respond({ refreshed: true }));
