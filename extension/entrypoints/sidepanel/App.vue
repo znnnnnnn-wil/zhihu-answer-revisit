@@ -1,17 +1,14 @@
 <script setup lang="ts">
 import { browser } from 'wxt/browser';
-import { computed, nextTick, watch } from 'vue';
 import { safeLink } from '../../src/sidepanel/safe-link';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
 import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
 import { useCorrections } from '../../src/sidepanel/use-corrections';
-import { useConfirmations } from '../../src/sidepanel/use-confirmations';
-import { findingCards } from '../../src/sidepanel/finding-groups';
-import type { FactCheck, Finding } from '../../src/types';
+import type { Finding } from '../../src/types';
 
 const session = usePageSession();
 const {
-  page, serviceUrl, findings, unverifiedVersionFindings, factChecks, selectedFactId, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  page, findings, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
   refresh, readCheck, analyze, stopAnalysis, reloadPage,
 } = session;
 const {
@@ -19,38 +16,12 @@ const {
   useSelectedText, diagnose,
 } = useDiagnosis(session);
 const {
-  shared, selectedCorrection, locationError, unlocatedFinding, connection, sharing, sharedGroups, sharedFindings, visibleFindings, visibleFindingCards,
-  selectSharedCorrection, locateFinding, share, withdraw,
+  selectedCorrection, locationError, unlocatedFinding, locateFinding,
 } = useCorrections(session, browser, false);
-const confirmationCards = computed(() => findingCards(session.findings.value, session.groups.value));
-const factSections = computed(() => [
-  { verdict: 'contradicted', title: '与来源不符的说法', items: factChecks.value.filter(item => item.verdict === 'contradicted') },
-  { verdict: 'unverified', title: '暂无法核实的说法', items: factChecks.value.filter(item => item.verdict === 'unverified') },
-].filter(section => section.items.length));
-const { confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation } = useConfirmations(session);
 
 function onFindingCardClick(finding: Finding) {
   if (window.getSelection()?.isCollapsed !== false) void locateFinding(finding);
 }
-
-function factLocationFailed(fact: FactCheck) {
-  return fact.occurrences.some(item => unlocatedFinding.value === item);
-}
-
-function factEvidenceQuotes(fact: FactCheck) {
-  if (fact.evidenceQuotes?.length) return [...new Set(fact.evidenceQuotes)];
-  return fact.evidenceQuote ? [fact.evidenceQuote] : [];
-}
-
-watch(selectedFactId, async id => {
-  if (!id) return;
-  await nextTick();
-  const card = document.getElementById('fact-' + id);
-  const group = card?.closest<HTMLDetailsElement>('details.fact-group');
-  if (group) group.open = true;
-  card?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  selectedFactId.value = '';
-});
 </script>
 
 <template>
@@ -66,15 +37,13 @@ watch(selectedFactId, async id => {
         <p v-if="page.title">{{ page.title }}</p>
       </div>
       <button v-if="busy" class="check" type="button" @click="stopAnalysis">停止检查</button>
-      <button v-else class="primary check" type="button" :disabled="confirming !== null" @click="analyze">核查内容</button>
+      <button v-else class="primary check" type="button" @click="analyze">检查教程版本</button>
       <div v-if="pageNeedsReload" class="notice" role="status">
         <p>请刷新知乎页面，重新读取正文。</p>
         <button class="reload" type="button" :disabled="reloadingPage" @click="reloadPage">刷新文章</button>
       </div>
-      <p v-if="connection && connection !== checkStatus && connection !== status" class="notice">{{ connection }}</p>
       <p v-if="checkStatus" class="notice" role="status">{{ checkStatus }}</p>
       <p v-if="status" class="notice" role="status">{{ status }}</p>
-      <p v-if="confirmationStatus" class="notice" role="status">{{ confirmationStatus }} <button class="link" type="button" @click="refreshConfirmations">重试</button></p>
 
       <article v-if="selectedCorrection" class="card selected">
         <div class="row"><strong>{{ selectedCorrection.summary }}</strong><button type="button" class="link" @click="selectedCorrection = null">关闭</button></div>
@@ -83,7 +52,6 @@ watch(selectedFactId, async id => {
         <p class="versions">受影响版本 · {{ selectedCorrection.affectedVersions }}</p>
         <p class="field-label">修改建议</p>
         <pre>{{ selectedCorrection.suggestion }}</pre>
-        <p v-if="selectedCorrection.verificationStatus" class="verification">{{ selectedCorrection.verificationStatus === 'reproduced' ? '已复现' : '读者确认有效' }}<template v-if="selectedCorrection.verifiedEnvironment"> · {{ selectedCorrection.verifiedEnvironment }}</template></p>
         <a v-if="safeLink(selectedCorrection.evidenceUrl)" :href="safeLink(selectedCorrection.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看参考来源 ↗</a>
       </article>
 
@@ -120,83 +88,22 @@ watch(selectedFactId, async id => {
         </div>
       </details>
 
-      <component :is="section.verdict === 'contradicted' ? 'section' : 'details'"
-        v-for="section in factSections" :key="section.verdict" class="fact-group">
-        <h2 v-if="section.verdict === 'contradicted'">{{ section.title }}</h2>
-        <summary v-else>{{ section.title }}（{{ section.items.length }}）</summary>
-        <article v-for="fact in section.items" :id="'fact-' + fact.id" :key="fact.id"
-          class="card fact-card" :class="{ 'fact-problem': fact.verdict === 'contradicted' }">
-          <strong>{{ fact.statement }}</strong>
-          <p class="fact-explanation">{{ fact.explanation }}</p>
-          <blockquote v-for="quote in factEvidenceQuotes(fact)" :key="quote">{{ quote }}</blockquote>
-          <a v-if="safeLink(fact.evidenceUrl ?? '')" :href="safeLink(fact.evidenceUrl ?? '')"
-            target="_blank" rel="noopener noreferrer">查看参考来源 ↗</a>
-          <div class="fact-locations">
-            <button v-for="(occurrence, index) in fact.occurrences"
-              :key="occurrence.segmentId + occurrence.quote" class="link member-location" type="button"
-              @click="locateFinding(occurrence)">
-              {{ fact.occurrences.length > 1 ? '定位原文 ' + (index + 1) : '定位原文' }}
-            </button>
-          </div>
-          <p v-if="factLocationFailed(fact)" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
-        </article>
-      </component>
-
-      <details v-if="unverifiedVersionFindings.length" class="fact-group">
-        <summary>暂无法核实的版本内容（{{ unverifiedVersionFindings.length }}）</summary>
-        <article v-for="item in unverifiedVersionFindings" :key="item.id ?? item.segmentId + item.quote" class="card fact-card">
-          <blockquote>{{ item.quote }}</blockquote>
-          <button class="link member-location" type="button" @click="locateFinding(item)">定位原文</button>
-          <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
-        </article>
-      </details>
-
-      <section v-if="confirmationCards.length">
+      <section v-if="findings.length">
         <h2>版本提醒</h2>
-        <article v-for="card in confirmationCards" :key="card.id"
-          class="card finding-card" @click="onFindingCardClick(card.members[0]!.item)">
-          <button class="item link finding-title" type="button" :aria-label="'定位原文：' + card.summary"
-            title="定位原文" @click.stop="locateFinding(card.members[0]!.item)"><strong>{{ card.summary }}</strong></button>
-          <p class="versions">受影响版本 · {{ card.affectedVersions }}</p>
-          <div v-if="confirmations[card.id]" class="confirmation" @click.stop>
-            <button type="button" :aria-pressed="confirmations[card.id]!.confirmed"
-              :title="confirmations[card.id]!.confirmed ? '点击撤回确认' : '确认此问题适用于上述版本'"
-              :disabled="busy || confirming !== null" @click.stop="toggleConfirmation(card.id)">
-              {{ confirming === card.id ? '正在保存…' : confirmations[card.id]!.confirmed ? '已确认' : '确认此问题' }}
-            </button>
-            <span>{{ confirmations[card.id]!.count }} 次读者确认</span>
-          </div>
-          <p v-if="confirmationErrors[card.id]" class="notice" role="status">{{ confirmationErrors[card.id] }}</p>
-          <template v-if="card.grouped && card.suggestion">
-            <p class="field-label">修改建议</p>
-            <pre class="group-suggestion">{{ card.suggestion }}</pre>
-          </template>
-          <div v-if="card.grouped && card.evidenceLinks?.length" class="group-sources">
-            <a v-for="(link, index) in card.evidenceLinks" :key="link" :href="link"
-              target="_blank" rel="noopener noreferrer" @click.stop>参考来源{{ card.evidenceLinks.length > 1 ? ` ${index + 1}` : '' }} ↗</a>
-          </div>
-          <p v-if="card.grouped && card.members.some(({ item }) => unlocatedFinding === item)"
-            class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
-          <component :is="card.grouped ? 'details' : 'div'" :class="{ 'finding-locations': card.grouped }"
-            @click.stop>
-            <summary v-if="card.grouped">查看 {{ card.members.length }} 处原文{{ card.suggestion ? '' : '与改法' }}</summary>
-            <div v-for="({ item, index }, position) in card.members" :key="item.id ?? index"
-              class="finding-member" @click.stop="onFindingCardClick(item)">
-              <button v-if="card.grouped" class="link member-location" type="button"
-                @click.stop="locateFinding(item)">定位原文 {{ position + 1 }}</button>
-              <blockquote>{{ item.quote }}</blockquote>
-              <template v-if="!card.suggestion">
-                <p class="field-label">修改建议</p>
-                <pre>{{ item.suggestion }}</pre>
-              </template>
-              <p v-if="!card.grouped && unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
-              <a v-if="!card.grouped && safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
-            </div>
-          </component>
+        <article v-for="(item, index) in findings" :key="item.id ?? index"
+          class="card finding-card" @click="onFindingCardClick(item)">
+          <button class="item link finding-title" type="button" :aria-label="'定位原文：' + item.summary"
+            title="定位原文" @click.stop="locateFinding(item)"><strong>{{ item.summary }}</strong></button>
+          <p class="versions">受影响版本 · {{ item.affectedVersions }}</p>
+          <blockquote>{{ item.quote }}</blockquote>
+          <p class="field-label">修改建议</p>
+          <pre>{{ item.suggestion }}</pre>
+          <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
+          <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
         </article>
       </section>
     </template>
-    <p v-else class="notice">打开一篇知乎专栏文章或具体回答，再核查内容。</p>
+    <p v-else class="notice">打开一篇知乎专栏文章或具体回答，再检查教程版本。</p>
   </main>
 </template>
 
@@ -240,24 +147,10 @@ a { color: #1c57ca; font-size: 12px; }
 .link { padding: 0; border: 0; white-space: nowrap; }
 .settings { margin-left: auto; font-size: 12px; }
 .selected { border-color: #9fbaf0; }
-.confirmation { display: flex; align-items: center; gap: 9px; margin: 8px 0; color: #4d6080; font-size: 12px; }
 .item { display: grid; gap: 5px; width: 100%; text-align: left; white-space: normal; }
-.item span { color: #4d6080; font-size: 12px; }
 .finding-card { cursor: pointer; }
 .finding-card:hover, .finding-card:focus-within { border-color: #9fbaf0; }
 .finding-title { color: inherit; background: transparent; }
 .finding-title:hover { color: #1c57ca; background: transparent; }
 .finding-location-error { margin-top: 8px; }
-.group-sources { display: flex; gap: 12px; flex-wrap: wrap; }
-.finding-locations { border: 0; border-top: 1px solid #e0e7f1; border-radius: 0; margin: 10px 0 0; padding: 9px 0 0; cursor: default; }
-.finding-locations > summary { color: #234f91; font-size: 12px; }
-.finding-locations[open] > summary { margin-bottom: 10px; }
-.finding-member + .finding-member { border-top: 1px solid #e0e7f1; margin-top: 12px; padding-top: 12px; }
-.member-location { font-size: 12px; }
-.fact-explanation { margin: 8px 0; white-space: pre-wrap; }
-.fact-problem { border-color: #b8c9e8; }
-.fact-locations { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; }
-.fact-group > summary { margin-bottom: 0; }
-.fact-group[open] > summary { margin-bottom: 12px; }
-.fact-group > .fact-card:last-child { margin-bottom: 0; }
 </style>

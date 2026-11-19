@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { A, B, config, correction, finding, url, defer, flush, harness, view, contentHarness } from './helpers/runtime.mjs';
+import { A, B, config, correction, finding, url, defer, flush, harness, legacyPanel, view, contentHarness } from './helpers/runtime.mjs';
 
 test('侧栏概括检查结果并提示未覆盖的正文', async () => {
   const h = harness();
@@ -17,7 +17,7 @@ test('侧栏概括检查结果并提示未覆盖的正文', async () => {
 
   state = { ...state, findings: [], insufficientEvidence: false, omittedCharacters: 100 };
   await panel.readCheck();
-  assert.equal(panel.checkStatus.value, '根据已取得的资料，未发现需要更新的内容。本次只检查了部分正文。');
+  assert.equal(panel.checkStatus.value, '本次只检查了部分正文。已检查的内容暂未发现需要更新的步骤。');
 
   state = { ...state, insufficientEvidence: true, omittedCharacters: 0 };
   await panel.readCheck();
@@ -36,7 +36,7 @@ test('侧栏概括检查结果并提示未覆盖的正文', async () => {
   assert.equal(panel.checkStatus.value, state.message);
 });
 
-test('侧栏等待整篇复核结束后直接展示最终分组', async () => {
+test('侧栏等待复核结束后按原文位置计数，不合并旧分组', async () => {
   const h = harness();
   const send = h.browser.tabs.sendMessage;
   const findings = [1, 2, 3, 4].map(index => ({ ...finding, id: `F${index}`, segmentId: `block-${index}` }));
@@ -46,23 +46,23 @@ test('侧栏等待整篇复核结束后直接展示最终分组', async () => {
   h.browser.tabs.sendMessage = async (tab, message) => message.type === 'check-state'
     ? { url, serviceUrl: A, state } : send(tab, message);
   const panel = await view('entrypoints/sidepanel/App.vue', h);
-  assert.equal(panel.confirmationCards.value.length, 0);
+  assert.equal(panel.findings.value.length, 0);
   state = { ...state, groups: [group] };
   await panel.readCheck();
-  assert.equal(panel.confirmationCards.value.length, 0);
+  assert.equal(panel.findings.value.length, 0);
   state = { ...state, phase: 'completed' };
   await panel.readCheck();
-  assert.equal(panel.confirmationCards.value.length, 1);
-  assert.equal(panel.confirmationCards.value[0].members.length, 4);
-  assert.equal(panel.checkStatus.value, '有 1 个问题可能需要更新，涉及 4 处原文。');
+  assert.equal(panel.findings.value.length, 4);
+  assert.equal(panel.checkStatus.value, '有 4 处内容可能需要更新。');
+  assert.equal(h.calls.some(message => message.type === 'confirmation-read'), false);
   for (const phase of ['classifying', 'checking', 'stopped', 'failed']) {
     state = { ...state, phase, groups: [] };
     await panel.readCheck();
-    assert.equal(panel.confirmationCards.value.length, panel.busy.value ? 0 : 4);
+    assert.equal(panel.findings.value.length, panel.busy.value ? 0 : 4);
   }
 });
 
-test('未复核的版本候选仅在终态单独显示，并在切换服务时清除', async () => {
+test('未复核的版本候选只影响资料不足状态，不出现提醒', async () => {
   const h = harness();
   const send = h.browser.tabs.sendMessage;
   let state = { id: 'task', phase: 'checking', findings: [],
@@ -70,18 +70,17 @@ test('未复核的版本候选仅在终态单独显示，并在切换服务时�
   h.browser.tabs.sendMessage = (tabId, message) => message.type === 'check-state'
     ? Promise.resolve({ url, serviceUrl: A, state }) : send(tabId, message);
   const panel = await view('entrypoints/sidepanel/App.vue', h);
-  assert.equal(panel.unverifiedVersionFindings.value.length, 0);
+  assert.equal(panel.findings.value.length, 0);
   state = { ...state, phase: 'completed', reviewMessage: '版本复核超时。' };
   await panel.readCheck();
-  assert.equal(panel.confirmationCards.value.length, 0);
-  assert.equal(panel.unverifiedVersionFindings.value[0].quote, finding.quote);
-  assert.equal(panel.checkStatus.value, '有 1 处版本内容暂无法核实。版本复核超时。');
-  state = { ...state, factChecks: [] };
+  assert.equal(panel.findings.value.length, 0);
+  assert.equal(panel.checkStatus.value, '参考资料不足，暂时无法判断是否需要更新。');
+  state = { ...state, incomplete: true, factChecks: [] };
   await panel.readCheck();
-  assert.match(panel.checkStatus.value, /版本内容暂无法核实/);
+  assert.match(panel.checkStatus.value, /只检查了部分正文/);
   h.change(B);
   await flush();
-  assert.equal(panel.unverifiedVersionFindings.value.length, 0);
+  assert.equal(panel.findings.value.length, 0);
 });
 
 test('正文等待终态再标记本次提醒，并保留停止或失败前已经找到的位置', async () => {
@@ -250,7 +249,7 @@ test('手动停止检查或关闭自动检查后，正文变化不会重新启�
 test('切换服务后丢弃晚到的分析、分享和原文标记消息', async () => {
   const h = harness();
   const pending = defer();
-  const state = await view('entrypoints/sidepanel/App.vue', h);
+  const state = await legacyPanel(h, 'use-corrections', 'useCorrections');
   const originalSend = h.browser.tabs.sendMessage;
   h.browser.tabs.sendMessage = (tabId, message) => message.type === 'check-state'
     ? pending.promise : originalSend(tabId, message);
@@ -318,7 +317,6 @@ test('旧知乎标签刷新后恢复正文，不再自动加载旧共享勘误',
   await state.refresh();
   assert.equal(state.pageNeedsReload.value, false);
   assert.equal(state.page.value.title, '教程正文');
-  assert.equal(state.shared.value.length, 0);
   assert.equal(h.calls.some(message => message.type === 'corrections'), false);
 });
 

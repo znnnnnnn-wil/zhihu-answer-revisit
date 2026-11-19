@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { A, B, config, contentHarness, correction, defer, finding, flush, url, load, harness, mountSetup, view } from './helpers/runtime.mjs';
+import { A, B, config, contentHarness, correction, defer, finding, flush, url, load, harness, legacyPanel, mountSetup, view } from './helpers/runtime.mjs';
 
 const { correctionKey, groupCorrections } = load('src/corrections.ts');
 
@@ -149,7 +149,7 @@ for (const [operation, name] of [['share', '分享'], ['withdraw', '撤回']]) {
       rows = operation === 'share' ? [mine] : [];
       return operation === 'share' ? { correction: mine } : { withdrawn: true };
     };
-    const panel = await view('entrypoints/sidepanel/App.vue', h);
+    const panel = await legacyPanel(h, 'use-corrections', 'useCorrections');
     const saving = operation === 'share' ? panel.share(0, finding) : panel.withdraw([mine.id]);
     assert.notEqual(panel.sharing.value, null);
 
@@ -178,7 +178,7 @@ test('保存共享后页面暂时无法同步，仍显示已共享', async () =>
   };
   h.browser.runtime.sendMessage = async message => message.type === 'share'
     ? { correction: mine } : { corrections: [] };
-  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  const panel = await legacyPanel(h, 'use-corrections', 'useCorrections');
   panel.findings.value = [finding];
 
   await panel.share(0, finding);

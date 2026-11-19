@@ -142,6 +142,17 @@ export async function view(file, h) {
   return Object.assign(mounted.state, { unmount: mounted.unmount });
 }
 
+export async function legacyPanel(h, module, hook) {
+  const imports = { 'wxt/browser': { browser: h.browser } };
+  const { usePageSession } = load('src/sidepanel/use-page-session.ts', imports);
+  const useLegacy = load(`src/sidepanel/${module}.ts`, imports)[hook];
+  const mounted = await mountSetup(() => {
+    const session = usePageSession(h.browser);
+    return { ...session, ...useLegacy(session, h.browser, false) };
+  });
+  return Object.assign(mounted.state, { unmount: mounted.unmount });
+}
+
 export function contentHarness(h, blocks = ['intro', 'old text']) {
   const location = { href: url };
   const timers = new Map();

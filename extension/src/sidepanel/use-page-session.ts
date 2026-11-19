@@ -4,7 +4,6 @@ import { BACKEND_URL_KEY, DEFAULT_BACKEND_URL, normalizeBackendUrl } from '../ba
 import { sendPageMessage } from '../messaging';
 import { isActiveCheck, isZhihuContent } from '../protocol';
 import { parseZhihuSource } from '../zhihu-url';
-import { findingCards } from './finding-groups';
 import type { CheckState, FactCheck, Finding, IssueGroup, PageContent } from '../protocol';
 
 export interface PageSnapshot {
@@ -19,49 +18,21 @@ type PageLoaded = (snapshot: PageSnapshot, isCurrent: () => boolean) => Promise<
 
 function describeCheck(state?: CheckState): string {
   if (!state) return '';
-  const reviewMessage = state.reviewMessage?.trim();
-  const withReview = (message: string) => reviewMessage ? `${message}${reviewMessage}` : message;
   switch (state.phase) {
     case 'classifying': return '正在判断这篇内容是否为教程…';
     case 'checking': return '正在查找资料并核对内容…';
-    case 'skipped': return '已跳过自动版本检查，你可以手动核查内容。';
-    case 'stopped': return withReview(state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。');
+    case 'skipped': return '已跳过自动版本检查，你可以手动检查教程版本。';
+    case 'stopped': return state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。';
     case 'failed': return state.message || '检查未完成，请重试。';
     case 'completed': {
-      const count = findingCards(state.findings, state.groups).length;
-      const unverifiedVersionCount = state.unverifiedVersionFindings?.length ?? 0;
-      const unverifiedVersionNote = unverifiedVersionCount
-        ? `有 ${unverifiedVersionCount} 处版本内容暂无法核实。` : '';
-      // 较早版本的后端只在说明文字里标记资料不足。
-      const insufficientEvidence = state.insufficientEvidence
-        ?? state.message?.includes('当前片段缺少可核查的版本依据');
-      let outcome: string;
-      if (state.findings.length) {
-        outcome = count < state.findings.length
-          ? `有 ${count} 个问题可能需要更新，涉及 ${state.findings.length} 处原文。`
-          : `有 ${state.findings.length} 处内容可能需要更新。`;
-        if (insufficientEvidence) outcome += '部分内容缺少参考资料，暂时无法判断。';
-      } else if (unverifiedVersionCount) {
-        outcome = '';
-      } else if (insufficientEvidence) {
-        outcome = '参考资料不足，暂时无法判断是否需要更新。';
-      } else if (state.insufficientEvidence === false) {
-        outcome = '根据已取得的资料，未发现需要更新的内容。';
-      } else {
-        outcome = '检查已完成，暂未发现有依据的版本问题。';
-      }
-      if (state.factChecks) {
-        const counts = { supported: 0, contradicted: 0, unverified: 0 };
-        for (const fact of state.factChecks) counts[fact.verdict]++;
-        const summary = state.factChecks.length
-          ? `发现 ${counts.contradicted} 个事实问题。${counts.supported} 条说法与来源一致，${counts.unverified} 条暂无法核实。`
-          : state.factCoverageLimited ? '事实核查未取得可用结果。' : '本次未识别到可独立核查的事实说法。';
-        const versionNote = state.findings.length ? outcome : '';
-        const coverage = state.factCoverageLimited ? '部分内容未完成事实核查。' : '';
-        outcome = summary + versionNote + coverage;
-      }
-      const coverage = state.omittedCharacters ? '本次只检查了部分正文。' : '';
-      return withReview(outcome + unverifiedVersionNote + coverage);
+      const insufficient = Boolean(state.unverifiedVersionFindings?.length) || (state.insufficientEvidence
+        ?? state.message?.includes('当前片段缺少可核查的版本依据'));
+      const coverage = state.incomplete || state.omittedCharacters ? '本次只检查了部分正文。' : '';
+      if (state.findings.length) return `有 ${state.findings.length} 处内容可能需要更新。`
+        + (insufficient ? '部分内容缺少参考资料，暂时无法判断。' : '') + coverage;
+      if (insufficient) return '参考资料不足，暂时无法判断是否需要更新。' + coverage;
+      if (coverage) return coverage + '已检查的内容暂未发现需要更新的步骤。';
+      return '检查已完成，暂未发现需要更新的步骤。';
     }
   }
 }
