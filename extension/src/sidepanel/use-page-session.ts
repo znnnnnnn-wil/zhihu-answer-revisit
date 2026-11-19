@@ -28,9 +28,11 @@ function describeCheck(state?: CheckState): string {
       const insufficient = Boolean(state.unverifiedVersionFindings?.length) || (state.insufficientEvidence
         ?? state.message?.includes('当前片段缺少可核查的版本依据'));
       const coverage = state.incomplete || state.omittedCharacters ? '本次只检查了部分正文。' : '';
+      const unlocated = state.unlocatedCandidates ? `有 ${state.unlocatedCandidates} 条疑点暂时无法定位原文。` : '';
       if (state.findings.length) return `有 ${state.findings.length} 处内容可能需要更新。`
-        + (insufficient ? '部分内容缺少参考资料，暂时无法判断。' : '') + coverage;
-      if (insufficient) return '参考资料不足，暂时无法判断是否需要更新。' + coverage;
+        + (insufficient ? '部分内容缺少参考资料，暂时无法判断。' : '') + unlocated + coverage;
+      if (insufficient) return '参考资料不足，暂时无法判断是否需要更新。' + unlocated + coverage;
+      if (unlocated) return unlocated + coverage;
       if (coverage) return coverage + '已检查的内容暂未发现需要更新的步骤。';
       return '检查已完成，暂未发现需要更新的步骤。';
     }

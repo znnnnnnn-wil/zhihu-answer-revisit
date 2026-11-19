@@ -171,6 +171,82 @@ class CheckTests(unittest.TestCase):
         self.assertEqual([finding["quote"] for finding in state["findings"]], [old])
         self.assertFalse(state["insufficientEvidence"])
 
+    def test_repeated_clock_calls_are_reviewed_at_each_original_location(self):
+        quote = "start = time.clock()"
+        context = f"import time\n{quote}\nwork()"
+        suspect = {"quote": quote, "context": context, "question": "Python time.clock removal"}
+
+        def review(_base, _key, _name, _prompt, data, **kwargs):
+            if "candidates" not in data:
+                return {"isTutorial": True, "suspects": [suspect, suspect]}
+            first, second = data["candidates"]
+            self.assertTrue(first["before"].endswith("浅拷贝示例\nimport time\n"))
+            self.assertTrue(second["before"].endswith(f"{second_section}\nimport time\n"))
+            self.assertEqual(first["sources"], second["sources"])
+            return {"findings": [
+                {"candidate": row["candidate"], "needsUpdate": True, "sourceId": row["sources"][0]["id"],
+                 "summary": "time.clock() 已移除", "affectedVersions": "Python 3.8+",
+                 "suggestion": "改用 time.perf_counter()"}
+                if not row["before"].endswith("Python 3.7 示例\nimport time\n")
+                else {"candidate": row["candidate"], "needsUpdate": False}
+                for row in (first, second)
+            ], "insufficientEvidence": False}
+
+        self.classify.side_effect = review
+        for second_section, count in (("深拷贝示例", 2), ("Python 3.7 示例", 1)):
+            with self.subTest(second_section=second_section):
+                self.fetch.reset_mock()
+                body = f"🐍 浅拷贝示例\n{context}\n\n{second_section}\n{context}"
+                state = self.start({**payload(0, automatic=False), "text": body})
+                self.assertEqual(state["phase"], "completed")
+                self.assertFalse(state["insufficientEvidence"])
+                self.assertEqual(state["unlocatedCandidates"], 0)
+                findings = state["findings"]
+                self.assertEqual(len({finding["id"] for finding in findings}), count)
+                self.assertEqual([finding["offset"] for finding in findings],
+                                 [body.index(quote) + 1, body.rindex(quote) + 1][:count])
+                self.assertEqual({finding["segmentId"] for finding in findings}, {"article"})
+                self.assertEqual({finding["evidenceUrl"] for finding in findings}, {
+                    "https://docs.python.org/3/whatsnew/3.8.html#api-and-feature-removals"})
+                self.fetch.assert_called_once()
+
+    def test_missing_quote_is_a_location_issue(self):
+        self.classify.return_value = {"isTutorial": True, "suspects": [
+            {"quote": "not present", "question": "version boundary"}]}
+        state = self.start(payload(automatic=False))
+        self.assertEqual((state["phase"], state["unlocatedCandidates"]), ("completed", 1))
+        self.assertFalse(state["insufficientEvidence"])
+        self.assertEqual(state["findings"], [])
+        self.classify.assert_called_once()
+        self.search.assert_not_called()
+        self.fetch.assert_not_called()
+
+    def test_repeated_occurrences_use_bounded_review_batches(self):
+        quote = "start = time.clock()"
+        review_sizes = []
+
+        def review(_base, _key, _name, _prompt, data, **kwargs):
+            if "candidates" not in data:
+                return {"isTutorial": True, "suspects": [{"quote": quote, "question": "Python time.clock removal"}]}
+            review_sizes.append(len(data["candidates"]))
+            return {"findings": [
+                {"candidate": row["candidate"], "needsUpdate": True, "sourceId": row["sources"][0]["id"],
+                 "summary": "time.clock() 已移除", "affectedVersions": "Python 3.8+",
+                 "suggestion": "改用 time.perf_counter()"}
+                for row in data["candidates"]
+            ], "insufficientEvidence": False}
+
+        self.classify.side_effect = review
+        body = ("\n" + quote) * (article_check.MAX_REVIEW_CANDIDATES + 1)
+        state = self.start({**payload(0, automatic=False), "text": body})
+        self.assertEqual(state["phase"], "completed")
+        self.assertTrue(state["incomplete"])
+        self.assertFalse(state["insufficientEvidence"])
+        self.assertEqual(sum(review_sizes), article_check.MAX_REVIEW_CANDIDATES)
+        self.assertTrue(all(size <= article_check.REVIEW_BATCH_SIZE for size in review_sizes))
+        self.assertEqual(len(state["findings"]), article_check.MAX_REVIEW_CANDIDATES)
+        self.fetch.assert_called_once()
+
     def test_automatic_reuses_query_variants_but_not_changed_content(self):
         first = self.start(payload())
         second = self.start(payload(sourceUrl="https://zhuanlan.zhihu.com/p/123?utm=2#section"))

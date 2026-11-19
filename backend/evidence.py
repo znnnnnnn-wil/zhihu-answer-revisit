@@ -74,6 +74,12 @@ def article_library_context(text: str) -> str:
 def known_evidence(text: str, *, library_context: str = "") -> list[Evidence]:
     library_text = text + "\n" + library_context
     evidence = []
+    if re.search(r"\btime\.clock\s*\(", text):
+        evidence.append(Evidence(
+            url="https://docs.python.org/3/whatsnew/3.8.html#api-and-feature-removals",
+            excerpt="Python 3.8 removed time.clock(), which was deprecated in Python 3.3. "
+                    "Use time.perf_counter() for elapsed time or time.process_time() for CPU time.",
+        ))
     if "collections.Iterable" in text or re.search(r"from\s+collections\s+import[^\n]*\bIterable\b", text):
         evidence.append(Evidence(
             url="https://docs.python.org/3.10/whatsnew/3.10.html#removed",
