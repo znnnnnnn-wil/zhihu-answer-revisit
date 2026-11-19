@@ -29,7 +29,7 @@ test('卸载后丢弃迟到的检查和诊断结果，不再触发页面请求',
   h.browser.tabs.sendMessage = async () => check.promise;
   h.browser.runtime.sendMessage = async () => diagnosis.promise;
   panel.diagnosisQuote.value = 'old text';
-  panel.errorReport.value = 'error';
+  panel.problemDescription.value = 'error';
   const checking = panel.readCheck();
   const diagnosing = panel.diagnose();
   panel.unmount();
@@ -63,7 +63,7 @@ test('独立诊断模块的公开接口可单独挂载，重启检查不取消�
   h.browser.tabs.sendMessage = async (tabId, message) => message.type === 'start-check'
     ? { started: true } : send(tabId, message);
   panel.diagnosisQuote.value = 'old text';
-  panel.errorReport.value = 'error';
+  panel.problemDescription.value = 'error';
   const diagnosis = panel.diagnose();
   await panel.analyze();
   pending.resolve({ cause: 'cause', fix: 'fix', needsMoreInfo: false });
