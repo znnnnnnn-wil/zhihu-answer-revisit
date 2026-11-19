@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { A, config, finding, flush, harness, contentHarness, url } from './helpers/runtime.mjs';
 
-test('正文只标记有依据冲突的事实，并按本次检查位置跳转', async () => {
+test('正文只标记终态版本提醒，即使旧服务也返回事实结论', async () => {
   const h = harness();
   h.store[config.AUTO_CHECK_KEY] = false;
   const fact = {
@@ -20,9 +20,12 @@ test('正文只标记有依据冲突的事实，并按本次检查位置跳转',
   await flush();
   page.send({ type: 'start-check', url, serviceUrl: A, context: {} });
   await flush();
-  assert.equal(h.calls.find(item => item.type === 'check-create').input.checkFacts, true);
+  const request = h.calls.find(item => item.type === 'check-create').input;
+  assert.equal(request.checkFacts, undefined);
+  assert.equal(request.text, 'intro\n\nold text');
   assert.equal(page.renders.at(-1).length, 0);
-  state = { ...state, phase: 'completed', factChecks: [
+  const versionFinding = { ...finding, segmentId: 'article', offset: 7 };
+  state = { ...state, phase: 'completed', findings: [versionFinding], factChecks: [
     fact, { ...fact, id: 'correct', verdict: 'supported' },
     { ...fact, id: 'unknown', verdict: 'unverified', evidenceUrl: null },
   ] };
@@ -35,7 +38,7 @@ test('正文只标记有依据冲突的事实，并按本次检查位置跳转',
   assert.ok(page.renders.length > rendersBeforeMutation);
   assert.equal(page.renders.at(-1).length, 1);
   const response = page.send({ type: 'locate-finding', checkId: 'check', url,
-    serviceUrl: A, segmentId: 'block-1', quote: 'old text' });
+    serviceUrl: A, segmentId: 'article', quote: 'old text', offset: 7 });
   assert.equal(response.located, true);
   assert.equal(page.locatedTargets.at(-1), 2);
   assert.equal(page.send({ type: 'locate-finding', checkId: 'old-check', url,
@@ -45,7 +48,7 @@ test('正文只标记有依据冲突的事实，并按本次检查位置跳转',
   assert.equal(page.renders.at(-1).length, 0);
 });
 
-test('无法核实的版本候选可定位当前任务的原文，且不生成错误标记', async () => {
+test('无法核实的版本候选不生成标记，也不作为提醒定位', async () => {
   const h = harness();
   h.store[config.AUTO_CHECK_KEY] = false;
   h.browser.runtime.sendMessage = async () => ({
@@ -61,7 +64,7 @@ test('无法核实的版本候选可定位当前任务的原文，且不生成�
     segmentId: 'block-1', quote: finding.quote };
   assert.equal(page.send({ ...location, quote: 'wrong quote' }).located, false);
   assert.equal(page.send({ ...location, checkId: 'old-check' }).located, false);
-  assert.equal(page.send(location).located, true);
-  assert.equal(page.locatedTargets.at(-1), 2);
+  assert.equal(page.send(location).located, false);
+  assert.equal(page.locatedTargets.length, 0);
   assert.equal(page.renders.at(-1).length, 0);
 });

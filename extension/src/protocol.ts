@@ -42,7 +42,7 @@ export type PageRequest =
   | { type: 'start-check'; url: string; serviceUrl: string; context: Pick<AnalysisRequest, 'errorReport' | 'targetEnvironment' | 'evidence'> }
   | { type: 'filter-corrections'; corrections: SharedCorrection[] }
   | { type: 'locate-correction'; url: string; serviceUrl: string; correction: SharedCorrection }
-  | { type: 'locate-finding'; url: string; serviceUrl: string; checkId: string; segmentId: string; quote: string }
+  | { type: 'locate-finding'; url: string; serviceUrl: string; checkId: string; segmentId: string; quote: string; offset?: number | null }
   | { type: 'refresh-corrections' };
 
 export interface PageResponseMap {

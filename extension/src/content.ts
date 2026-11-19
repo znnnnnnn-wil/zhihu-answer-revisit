@@ -331,11 +331,13 @@ export function renderCorrections(corrections: Correction[], onSelect: (item: Co
       button.type = 'button';
       button.className = 'zhihu-revisit-marker';
       button.dataset.zhihuRevisitMarker = correction.id;
-      button.textContent = position ? '核查提示' : '有更新';
+      button.textContent = '有更新';
       if (target.tagName === 'LI') target.append(button);
       else target.after(button);
       markers.set(correction.id, { button, target });
     }
+    const label = position ? '版本提醒 · ' + correction.affectedVersions : '有更新';
+    if (button.textContent !== label) button.textContent = label;
     button.title = correction.summary;
     button.onclick = () => onSelect(correction);
     rendered.add(correction.id);

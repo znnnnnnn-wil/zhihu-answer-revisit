@@ -216,7 +216,7 @@ for (const phase of ['completed', 'skipped', 'checking']) {
     page.mutateBody();
     await page.tick();
     assert.equal(creates().length, 2);
-    assert.deepEqual([...creates()[1].input.segments].map(segment => segment.text), blocks);
+    assert.equal(creates()[1].input.text, blocks.join('\n\n'));
     assert.equal(h.calls.some(call => call.type === 'check-stop' && call.id === '1'), phase === 'checking');
   });
 }
