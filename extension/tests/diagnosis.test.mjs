@@ -17,7 +17,8 @@ test('全文检查保留结果，提交问题判断只使用已捕获的选区',
   const creates = () => h.calls.filter(call => call.type === 'check-create');
   assert.equal(creates().length, 1);
   assert.equal(creates()[0].input.automatic, true);
-  assert.equal(creates()[0].input.segments.map(segment => segment.text).join(','), 'intro,old text');
+  assert.equal(creates()[0].input.text, 'intro\n\nold text');
+  assert.equal(creates()[0].input.segments, undefined);
   assert.equal(page.renders.at(-1)[0].quote, finding.quote);
 
   h.browser.tabs.sendMessage = async (_tabId, message) => page.send(message);

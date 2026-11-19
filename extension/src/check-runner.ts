@@ -33,7 +33,7 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
     cancelRunning();
     generation++;
     clearTimeout(timer);
-    publish({ ...state, phase: 'stopped', message: '已停止检查，保留已完成的结果。' });
+    publish({ ...state, phase: 'stopped', message: '已停止检查。' });
   }
   async function poll(id: string, run: number) {
     if (run !== generation) return;
@@ -52,9 +52,9 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
     stop();
     const run = ++generation;
     service = serviceUrl;
-    const classify = input.automatic && !input.checkFacts;
+    const classify = input.automatic;
     publish({ id: '', phase: classify ? 'classifying' : 'checking', findings: [],
-      checked: 0, total: input.segments.length,
+      checked: 0, total: 0,
       omittedCharacters: input.omittedCharacters,
       message: classify ? '正在判断这篇文章是否为教程…' : '正在开始核查…' });
     try {

@@ -3,14 +3,14 @@ import { browser } from 'wxt/browser';
 import { correctionKey, groupCorrections } from '../corrections';
 import { sendApiMessage, sendPageMessage } from '../messaging';
 import { findingCards } from './finding-groups';
-import type { FactOccurrence, Finding, SelectedCorrection, SharedCorrection } from '../protocol';
+import type { Finding, SelectedCorrection, SharedCorrection } from '../protocol';
 import type { PageSession, PageSnapshot } from './use-page-session';
 
 export function useCorrections(session: PageSession, client = browser, loadShared = true) {
   const shared = ref<SharedCorrection[]>([]);
   const selectedCorrection = ref<SharedCorrection | null>(null);
   const locationError = ref('');
-  const unlocatedFinding = shallowRef<FactOccurrence>();
+  const unlocatedFinding = shallowRef<Pick<Finding, 'segmentId' | 'quote' | 'offset'>>();
   const connection = ref('');
   const sharing = ref<number | null>(null);
   const sharedGroups = computed(() => groupCorrections(shared.value));
@@ -45,7 +45,7 @@ export function useCorrections(session: PageSession, client = browser, loadShare
     }
   }
 
-  async function locateFinding(finding: FactOccurrence) {
+  async function locateFinding(finding: Pick<Finding, 'segmentId' | 'quote' | 'offset'>) {
     const snapshot = session.capture();
     const checkId = session.checkId.value;
     if (!snapshot || !checkId) return;
@@ -53,7 +53,7 @@ export function useCorrections(session: PageSession, client = browser, loadShare
     unlocatedFinding.value = undefined;
     const result = await sendPageMessage(snapshot.tabId, { type: 'locate-finding',
       url: snapshot.url, serviceUrl: snapshot.serviceUrl, checkId,
-      segmentId: finding.segmentId, quote: finding.quote }, client).catch(() => null);
+      segmentId: finding.segmentId, quote: finding.quote, offset: finding.offset }, client).catch(() => null);
     if (!result?.located && run === locationRequest && session.isAnalysisCurrent(snapshot)
       && session.checkId.value === checkId) {
       unlocatedFinding.value = finding;

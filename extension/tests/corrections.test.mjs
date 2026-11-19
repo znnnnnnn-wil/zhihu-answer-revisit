@@ -4,15 +4,15 @@ import { A, B, config, contentHarness, correction, defer, finding, flush, url, l
 
 const { correctionKey, groupCorrections } = load('src/corrections.ts');
 
-test('版本提醒定位检查时的正文，即使原文重复且检查顺序改变', async () => {
+test('全文检查用 UTF-16 偏移定位重复原文，不移动已选中的段落', async () => {
   const h = harness();
   h.store[config.AUTO_CHECK_KEY] = false;
-  const body = ['repeat', 'repeat', 'old text'];
-  const match = { ...finding, segmentId: 'block-3', quote: 'repeat' };
-  let segments;
+  const body = ['🐍 repeat', 'repeat', 'old text'];
+  const match = { ...finding, segmentId: 'article', offset: '🐍 repeat\n\n'.length, quote: 'repeat' };
+  let article;
   h.browser.runtime.sendMessage = async message => {
     if (message.type === 'check-create') {
-      segments = message.input.segments;
+      article = message.input.text;
       return { id: 'check', phase: 'completed', findings: [match], checked: 3, total: 3 };
     }
     return { corrections: [] };
@@ -21,7 +21,7 @@ test('版本提醒定位检查时的正文，即使原文重复且检查顺序�
   h.browser.tabs.sendMessage = async (_tab, message) => content.send(message);
   const panel = await view('entrypoints/sidepanel/App.vue', h);
   await panel.analyze();
-  assert.equal(segments.map(segment => segment.text).join(','), 'old text,repeat,repeat');
+  assert.equal(article, body.join('\n\n'));
   assert.equal(panel.findings.value.length, 1);
 
   await panel.locateFinding(panel.findings.value[0]);
@@ -32,6 +32,7 @@ test('版本提醒定位检查时的正文，即使原文重复且检查顺序�
 
   const old = { type: 'locate-finding', url, serviceUrl: A, checkId: 'previous', segmentId: match.segmentId, quote: match.quote };
   assert.equal(content.send(old).located, false);
+  assert.equal(content.send({ ...old, checkId: 'check', offset: match.offset - 1 }).located, false);
   assert.deepEqual(content.locatedTargets, [2]);
 });
 

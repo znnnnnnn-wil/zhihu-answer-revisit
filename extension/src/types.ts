@@ -25,6 +25,7 @@ export interface PageContent {
 export interface Finding {
   id?: string;
   segmentId: string;
+  offset?: number | null;
   quote: string;
   summary: string;
   affectedVersions: string;
@@ -103,10 +104,10 @@ export interface DiagnosisResult {
   needsMoreInfo: boolean;
 }
 
-export interface CheckInput extends AnalysisRequest {
+export interface CheckInput extends Omit<AnalysisRequest, 'segments'> {
   title: string;
   automatic: boolean;
-  checkFacts?: boolean;
+  text: string;
   omittedCharacters?: number;
 }
 
@@ -115,6 +116,7 @@ export interface CheckState extends AnalysisResult {
   unverifiedVersionFindings?: Finding[];
   reviewMessage?: string | null;
   insufficientEvidence?: boolean;
+  incomplete?: boolean;
   factChecks?: FactCheck[] | null;
   factCoverageLimited?: boolean;
   phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';
