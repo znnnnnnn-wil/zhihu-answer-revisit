@@ -97,6 +97,7 @@ export interface DiagnosisInput {
 }
 
 export interface DiagnosisResult {
+  outcome?: 'issue' | 'no_issue' | 'needs_info';
   cause: string;
   fix: string;
   needsMoreInfo: boolean;

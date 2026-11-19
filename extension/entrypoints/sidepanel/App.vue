@@ -15,7 +15,7 @@ const {
   refresh, readCheck, analyze, stopAnalysis, reloadPage,
 } = session;
 const {
-  diagnosisQuote, errorReport, diagnosis, diagnosisStatus, diagnosing, environment, sourceUrl, sourceExcerpt,
+  diagnosisQuote, problemDescription, diagnosis, diagnosisStatus, diagnosing, environment, sourceUrl, sourceExcerpt,
   useSelectedText, diagnose,
 } = useDiagnosis(session);
 const {
@@ -88,28 +88,35 @@ watch(selectedFactId, async id => {
       </article>
 
       <details>
-        <summary>我遇到了报错</summary>
-        <p v-if="!diagnosisQuote && !diagnosisStatus" class="diagnosis-hint">先在知乎正文选中出错的文字或代码。</p>
+        <summary>我遇到了问题</summary>
+        <p v-if="!diagnosisQuote && !diagnosisStatus" class="diagnosis-hint">先在知乎正文选中有疑问的段落或代码。</p>
         <button type="button" :disabled="diagnosing" @click="useSelectedText">读取选中原文</button>
         <template v-if="diagnosisQuote">
           <p class="field-label quote-label">选中的原文</p>
           <blockquote aria-label="选中的原文">{{ diagnosisQuote }}</blockquote>
-          <label>报错信息<textarea v-model="errorReport" :disabled="diagnosing" maxlength="2000" rows="3" placeholder="粘贴运行时看到的报错"></textarea></label>
+          <label>问题描述<textarea v-model="problemDescription" :disabled="diagnosing" maxlength="2000" rows="3" placeholder="例如：这行代码还能用吗？也可以粘贴报错。"></textarea></label>
           <details class="diagnosis-options">
             <summary>补充运行环境或参考资料（选填）</summary>
             <label>运行环境<input v-model="environment" :disabled="diagnosing" maxlength="500" placeholder="例如 Python 3.10.11"></label>
             <label>参考文档链接<input v-model="sourceUrl" :disabled="diagnosing" maxlength="500" placeholder="https://…"></label>
             <label>文档中的相关内容<textarea v-model="sourceExcerpt" :disabled="diagnosing" maxlength="3000" rows="3"></textarea></label>
           </details>
-          <button type="button" :disabled="diagnosing" @click="diagnose">{{ diagnosing ? '正在诊断…' : '诊断这一步' }}</button>
+          <button type="button" :disabled="diagnosing" @click="diagnose">{{ diagnosing ? '正在判断…' : '判断问题' }}</button>
         </template>
         <p v-if="diagnosisStatus" class="diagnosis-hint" role="status">{{ diagnosisStatus }}</p>
         <div v-if="diagnosis" class="diagnosis-result" role="status">
-          <p class="verification">{{ diagnosis.needsMoreInfo ? '需要补充信息' : 'AI 诊断建议 · 待验证' }}</p>
-          <strong>报错原因</strong>
-          <pre>{{ diagnosis.cause }}</pre>
-          <strong>{{ diagnosis.needsMoreInfo ? '下一步排查' : '修复方法' }}</strong>
-          <pre>{{ diagnosis.fix }}</pre>
+          <template v-if="diagnosis.needsMoreInfo">
+            <strong>需要补充信息</strong>
+            <pre>{{ diagnosis.fix }}</pre>
+          </template>
+          <template v-else>
+            <strong>{{ diagnosis.outcome === 'issue' ? '发现问题' : diagnosis.outcome === 'no_issue' ? '未发现问题' : '判断结果' }}</strong>
+            <pre>{{ diagnosis.cause }}</pre>
+            <template v-if="diagnosis.outcome !== 'no_issue'">
+              <strong>怎么解决</strong>
+              <pre>{{ diagnosis.fix }}</pre>
+            </template>
+          </template>
         </div>
       </details>
 

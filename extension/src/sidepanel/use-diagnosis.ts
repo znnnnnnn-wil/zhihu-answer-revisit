@@ -7,7 +7,7 @@ import { safeLink } from './safe-link';
 
 export function useDiagnosis(session: PageSession, client = browser) {
   const diagnosisQuote = ref('');
-  const errorReport = ref('');
+  const problemDescription = ref('');
   const diagnosis = ref<DiagnosisResult | null>(null);
   const diagnosisStatus = ref('');
   const diagnosing = ref(false);
@@ -19,7 +19,7 @@ export function useDiagnosis(session: PageSession, client = browser) {
   function resetDiagnosis() {
     diagnosisRun++;
     diagnosisQuote.value = '';
-    errorReport.value = '';
+    problemDescription.value = '';
     diagnosis.value = null;
     diagnosisStatus.value = '';
     diagnosing.value = false;
@@ -47,7 +47,7 @@ export function useDiagnosis(session: PageSession, client = browser) {
     }
     if (diagnosisQuote.value !== selected.quote) {
       diagnosisQuote.value = selected.quote;
-      errorReport.value = '';
+      problemDescription.value = '';
       diagnosis.value = null;
     }
     diagnosisStatus.value = '';
@@ -57,9 +57,9 @@ export function useDiagnosis(session: PageSession, client = browser) {
     const snapshot = session.capture();
     const quote = diagnosisQuote.value;
     if (!snapshot || !quote || diagnosing.value) return;
-    const error = errorReport.value.trim();
-    if (!error) {
-      diagnosisStatus.value = '请先粘贴遇到的报错。';
+    const description = problemDescription.value.trim();
+    if (!description) {
+      diagnosisStatus.value = '请先描述你遇到的问题。';
       return;
     }
     const referenceUrl = sourceUrl.value.trim();
@@ -71,29 +71,29 @@ export function useDiagnosis(session: PageSession, client = browser) {
     const current = () => run === diagnosisRun && session.isCurrent(snapshot);
     diagnosing.value = true;
     diagnosis.value = null;
-    diagnosisStatus.value = '正在分析报错…';
+    diagnosisStatus.value = '正在判断问题…';
     try {
       const result = await sendApiMessage({ type: 'diagnose', serviceUrl: snapshot.serviceUrl, input: {
-        sourceUrl: snapshot.url, quote, errorReport: error,
+        sourceUrl: snapshot.url, quote, errorReport: description,
         ...(environment.value.trim() ? { targetEnvironment: environment.value.trim() } : {}),
         ...(referenceUrl ? { referenceUrl } : {}),
         ...(sourceExcerpt.value.trim() ? { referenceExcerpt: sourceExcerpt.value.trim() } : {}),
       } }, client);
       if (!current()) return;
       if (result.error !== undefined || !result.cause || !result.fix) {
-        diagnosisStatus.value = result?.error || '没有收到诊断结果，请重试。';
+        diagnosisStatus.value = result?.error || '没有收到判断结果，请重试。';
         return;
       }
       diagnosis.value = result;
       diagnosisStatus.value = '';
     } catch {
-      if (current()) diagnosisStatus.value = '诊断请求未完成，请检查服务连接后重试。';
+      if (current()) diagnosisStatus.value = '判断未完成，请检查服务连接后重试。';
     } finally {
       if (current()) diagnosing.value = false;
     }
   }
 
   session.onReset(resetDiagnosis);
-  return { diagnosisQuote, errorReport, diagnosis, diagnosisStatus, diagnosing, environment, sourceUrl, sourceExcerpt,
+  return { diagnosisQuote, problemDescription, diagnosis, diagnosisStatus, diagnosing, environment, sourceUrl, sourceExcerpt,
     useSelectedText, diagnose };
 }

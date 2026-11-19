@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { B, finding, defer, flush, harness, view, contentHarness } from './helpers/runtime.mjs';
 
-test('全文检查完成后结果继续显示，报错诊断使用已捕获的选区并独立显示', async () => {
+test('全文检查保留结果，提交问题判断只使用已捕获的选区', async () => {
   const h = harness();
   h.browser.runtime.sendMessage = async message => {
     h.calls.push(message);
     if (message.type === 'check-create') return { id: 'check', phase: 'completed', findings: [finding], message: '已检查' };
-    if (message.type === 'diagnose') return { cause: '旧 API 已移除', fix: '使用新 API', needsMoreInfo: false };
+    if (message.type === 'diagnose') return { outcome: 'issue', cause: '旧 API 已移除', fix: '使用新 API', needsMoreInfo: false };
     return { corrections: [] };
   };
   const page = contentHarness(h);
@@ -33,21 +33,22 @@ test('全文检查完成后结果继续显示，报错诊断使用已捕获的�
   page.select('');
   await panel.useSelectedText();
   assert.equal(panel.diagnosisQuote.value, 'old text');
-  panel.errorReport.value = '版本报错';
+  panel.problemDescription.value = '这行代码在新版还能用吗？';
   await panel.diagnose();
   assert.equal(creates().length, 1);
   const request = h.calls.find(call => call.type === 'diagnose');
   assert.equal(request.input.quote, 'old text');
-  assert.equal(request.input.errorReport, '版本报错');
+  assert.equal(request.input.errorReport, '这行代码在新版还能用吗？');
   assert.equal(request.input.segments, undefined);
   assert.equal(request.input.targetEnvironment, undefined);
   assert.equal(request.input.referenceUrl, undefined);
   assert.equal(request.input.referenceExcerpt, undefined);
   assert.equal(panel.diagnosis.value.fix, '使用新 API');
+  assert.equal(panel.diagnosis.value.outcome, 'issue');
   assert.equal(panel.findings.value[0].quote, finding.quote);
 });
 
-test('报错补充信息各自选填，参考资料会随诊断提交', async () => {
+test('补充信息各自选填，参考资料会随问题提交', async () => {
   const h = harness();
   h.browser.runtime.sendMessage = async message => {
     h.calls.push(message);
@@ -55,7 +56,7 @@ test('报错补充信息各自选填，参考资料会随诊断提交', async ()
   };
   const panel = await view('entrypoints/sidepanel/App.vue', h);
   panel.diagnosisQuote.value = 'old text';
-  panel.errorReport.value = '报错';
+  panel.problemDescription.value = '报错';
   panel.environment.value = '  Python 3.11  ';
   panel.sourceUrl.value = ' https://docs.python.org/3/ ';
   await panel.diagnose();
@@ -99,9 +100,9 @@ test('切换服务会清除已经读取的选区并忽略迟到的报错诊断',
   h.browser.runtime.sendMessage = async message => message.type === 'diagnose' ? pending.promise : { corrections: [] };
   const panel = await view('entrypoints/sidepanel/App.vue', h);
   await panel.useSelectedText();
-  panel.errorReport.value = '版本报错';
+  panel.problemDescription.value = '版本报错';
   const diagnosis = panel.diagnose();
-  assert.match(panel.diagnosisStatus.value, /正在分析/);
+  assert.match(panel.diagnosisStatus.value, /正在判断/);
   h.change(B);
   pending.resolve({ cause: '旧结果', fix: '旧建议', needsMoreInfo: false });
   await diagnosis;
