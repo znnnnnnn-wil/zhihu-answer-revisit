@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import llm
 from .analysis import Finding, Segment
 from .article_check import (REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, Scan, article_windows, collect_sources,
-                            materialize_review, review_candidates, review_window)
+                            materialize_review, review_candidates, review_window, window_context)
 from .evidence import Evidence
 from .source import ZhihuSource
 from .grounding import IssueGroup
@@ -237,9 +237,9 @@ class CheckManager:
             for start, text in article_windows(body):
                 if not self._update(identity):
                     return
-                window_context = {**context, "articleOpening": body[:2000]} if start else context
+                current_context = {**context, **window_context(body, start, text)}
                 try:
-                    scan = llm.model_response(Scan, settings, SCAN_PROMPT, {**window_context, "text": text}, timeout=45)
+                    scan = llm.model_response(Scan, settings, SCAN_PROMPT, {**current_context, "text": text}, timeout=45)
                     tutorial |= scan.isTutorial
                     if not request.automatic or scan.isTutorial:
                         matches, missing, truncated = review_candidates(text, scan.suspects)
@@ -262,7 +262,7 @@ class CheckManager:
                             sources = [task.result() for task in tasks]
                             if not self._update(identity):
                                 return
-                            decision = review_window(text, window_context, batch, sources, reviewer)
+                            decision = review_window(text, current_context, batch, sources, reviewer)
                             reviewed = materialize_review(decision, batch, sources, lambda position, quote: locations[position, quote])
                             findings.extend(reviewed)
                             reviewed_any = True
