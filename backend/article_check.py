@@ -1,15 +1,18 @@
 """Read article text, look up concrete version questions, then review the findings."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from itertools import zip_longest
+import re
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, StrictBool, ValidationError, field_validator
 
 from . import llm
 from .analysis import Finding
+from .confirmations import ProblemSnapshot, normalized
 from .evidence import Evidence, SearchQuery, known_evidence, search_one
-from .grounding import EvidenceRecord, make_record
+from .grounding import EvidenceRecord, identity, make_record
 from .reference_fetch import fetch_reference
 
 
@@ -18,6 +21,7 @@ ARTICLE_CONTEXT = 2_000
 SCAN_LIMIT = 12
 REVIEW_BATCH_SIZE = 12
 MAX_REVIEW_CANDIDATES = REVIEW_BATCH_SIZE * 4
+ANCHOR_SIZE = 96
 
 
 class Suspect(BaseModel):
@@ -31,6 +35,20 @@ class Scan(BaseModel):
     suspects: list[Suspect] = Field(max_length=SCAN_LIMIT)
 
 
+@dataclass(frozen=True)
+class ReviewCandidate:
+    suspect: Suspect
+    position: int
+    previous: ProblemSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class CheckedProblem:
+    finding: Finding
+    snapshot: ProblemSnapshot
+    position: int
+
+
 class ReviewedFinding(BaseModel):
     candidate: int = Field(ge=0)
     needsUpdate: StrictBool
@@ -40,6 +58,7 @@ class ReviewedFinding(BaseModel):
     suggestion: str = Field(min_length=1, max_length=2000)
     followAlong: str | None = None
     evidenceQuote: str | None = None
+    issueCode: str = ""
 
     @field_validator("followAlong", "evidenceQuote", mode="before")
     @classmethod
@@ -48,10 +67,23 @@ class ReviewedFinding(BaseModel):
         text = value.strip() if isinstance(value, str) else ""
         return text if 0 < len(text) <= limit else None
 
+    @field_validator("issueCode", mode="before")
+    @classmethod
+    def normalize_issue_code(cls, value):
+        code = value.strip().lower() if isinstance(value, str) else ""
+        return code if re.fullmatch(r"[a-z0-9][a-z0-9_.:/+-]{0,139}", code) else ""
+
+
+class StillValid(BaseModel):
+    candidate: int = Field(ge=0)
+    sourceId: str = Field(min_length=1, max_length=100)
+    evidenceQuote: str = Field(min_length=1, max_length=400)
+
 
 class Review(BaseModel):
     findings: list[ReviewedFinding] = Field(max_length=REVIEW_BATCH_SIZE)
     insufficientEvidence: StrictBool
+    stillValid: list[StillValid] = Field(default_factory=list)
 
     @field_validator("findings", mode="before")
     @classmethod
@@ -59,6 +91,19 @@ class Review(BaseModel):
         if not isinstance(items, list):
             return items
         return [item for item in items if isinstance(item, dict) and item.get("needsUpdate") is True]
+
+    @field_validator("stillValid", mode="before")
+    @classmethod
+    def usable_counter_evidence(cls, items):
+        if not isinstance(items, list):
+            return []
+        valid = []
+        for item in items[:REVIEW_BATCH_SIZE]:
+            try:
+                valid.append(StillValid.model_validate(item))
+            except ValidationError:
+                continue
+        return valid
 
 
 SCAN_PROMPT = """通读知乎正文，判断是否包含可照做的软件安装、配置、命令或编程步骤。
@@ -85,9 +130,11 @@ articleOpening 提供文章背景，previousContext 和 followingContext 提供�
 确认问题时引用实际存在于这个候选的 sources 中、最能支持结论的 sourceId。说明具体版本和条件，区分弃用仍可用与已移除。
 给出有根据的简明改法，保留原有示例的行为，不能确定改法时提示查看来源中的迁移说明。不要声称运行过代码。
 可选 followAlong 用一句话告诉读者在哪个环境能继续或何时要改，例：「使用 pandas 2.0 及以上时，先替换这一行。」不要假定读者已安装什么，也不要推断整篇教程可用。能从所选来源直接摘出支持版本或改法的原句时，填入 evidenceQuote，逐字摘录，不翻译。
+issueCode 用小写英文写成「完整技术对象:变化类型:版本边界」，例如 pandas.dataframe.append:removed:2.0。候选有 previousIssue 时，用当前正文和本次查到的来源独立判断。只有能确认是同一版本问题才沿用其 issueCode。重叠候选涉及同一问题时优先使用历史候选，只返回一条。
+只有 previousIssue 且当次依据明确表明原写法在正文的相同条件下仍然有效时，才在 stillValid 列出 candidate、sourceId 和逐字的 evidenceQuote。条件不明或资料不足时省略这条结论。
 needsUpdate 必须为布尔值。原用法有效的疑点可直接跳过，或只返回 candidate 和 needsUpdate: false，不附修改建议。
 对仍缺少足够资料的疑点跳过并令 insufficientEvidence 为 true。
-只返回 JSON {"findings":[{"candidate":0,"needsUpdate":true,"sourceId":"...","summary":"...","affectedVersions":"...","suggestion":"...","followAlong":null,"evidenceQuote":null},{"candidate":1,"needsUpdate":false}],"insufficientEvidence":false}。"""
+只返回 JSON {"findings":[{"candidate":0,"needsUpdate":true,"sourceId":"...","summary":"...","affectedVersions":"...","suggestion":"...","issueCode":"library.symbol:removed:2.0","followAlong":null,"evidenceQuote":null}],"insufficientEvidence":false,"stillValid":[]}。"""
 
 
 def article_windows(text: str):
@@ -124,6 +171,22 @@ def original_positions(text: str, quote: str) -> list[int]:
         positions.append(position)
         position = text.find(quote, position + len(quote))
     return positions
+
+
+def anchored_position(article: str, problem: ProblemSnapshot, positions: list[int]) -> int | None:
+    if len(positions) == 1 and not problem.requiresContext:
+        return positions[0]
+    matches, exact = [], []
+    for position in positions:
+        end = position + len(problem.quote)
+        before = bool(problem.before) and article.endswith(problem.before, 0, position)
+        after = bool(problem.after) and article.startswith(problem.after, end)
+        if before and after:
+            exact.append(position)
+        if (before and len(problem.before.strip()) >= 24) or (after and len(problem.after.strip()) >= 24):
+            matches.append(position)
+    choices = exact or matches
+    return choices[0] if len(choices) == 1 else None
 
 
 def review_candidates(text: str, suspects: list[Suspect]) -> tuple[list[tuple[Suspect, int]], int, bool]:
@@ -180,33 +243,45 @@ def collect_sources(suspect: Suspect, article: str, provided: list[Evidence], se
     return sorted(public_records, key=lambda item: priorities[item.origin])[:4]
 
 
-def review_window(text: str, context: dict, candidates, sources, settings) -> Review:
+def review_window(text: str, context: dict, candidates: list[ReviewCandidate], sources, settings) -> Review:
     previous = context.get("previousContext", "")
     following = context.get("followingContext", "")
     inputs = []
-    for index, (item, position) in enumerate(candidates):
+    for index, (candidate, records) in enumerate(zip(candidates, sources)):
+        item, position = candidate.suspect, candidate.position
         end = position + len(item.quote)
-        inputs.append({
-            "candidate": index, "quote": item.quote, "question": item.question, "position": position,
-            "before": (previous + text[max(0, position - 800):position])[-800:],
-            "after": (text[end:end + 400] + following)[:400],
-            "sources": [{"id": record.id, "url": str(record.url), "excerpt": record.excerpt[:1800],
-                         "origin": record.origin} for record in sources[index]],
-        })
-    return llm.model_response(Review, settings, REVIEW_PROMPT, {
-        **context, "text": text, "candidates": inputs,
-    }, timeout=40)
+        entry = {"candidate": index, "quote": item.quote, "question": item.question,
+                 "position": position, "before": (previous + text[max(0, position - 800):position])[-800:],
+                 "after": (text[end:end + 400] + following)[:400],
+                 "sources": [{"id": record.id, "url": str(record.url),
+                              "excerpt": record.excerpt[:1800], "origin": record.origin} for record in records]}
+        if prior := candidate.previous:
+            entry["previousIssue"] = {"issueCode": prior.issueCode, "affectedVersions": prior.affectedVersions}
+        inputs.append(entry)
+    return llm.model_response(Review, settings, REVIEW_PROMPT, {**context, "text": text, "candidates": inputs}, timeout=40)
 
 
-def materialize_review(review: Review, candidates, sources, locate) -> list[Finding]:
-    findings = {}
+def materialize_review(review: Review, candidates: list[ReviewCandidate], sources, locate,
+                       *, article: str, article_key: str, start: int) -> tuple[list[CheckedProblem], set[str]]:
+    problems = {}
+    valid = set()
+    for item in review.stillValid:
+        if item.candidate >= len(candidates):
+            continue
+        prior = candidates[item.candidate].previous
+        if prior and any(record.id == item.sourceId and record.origin in {"builtin", "fetched"}
+                         and item.evidenceQuote.strip() and item.evidenceQuote in record.excerpt[:1800]
+                         for record in sources[item.candidate]):
+            valid.add(prior.key)
+
     for item in review.findings:
         if item.candidate >= len(candidates):
             continue
         source = next((record for record in sources[item.candidate] if record.id == item.sourceId), None)
         if source is None:
             continue
-        suspect, position = candidates[item.candidate]
+        candidate = candidates[item.candidate]
+        suspect, position = candidate.suspect, candidate.position
         location = locate(position, suspect.quote)
         if location is None:
             continue
@@ -217,5 +292,25 @@ def materialize_review(review: Review, candidates, sources, locate) -> list[Find
         finding = Finding(segmentId=segment_id, offset=offset, quote=suspect.quote, summary=item.summary,
                           affectedVersions=item.affectedVersions, suggestion=item.suggestion, evidenceUrl=source.url,
                           followAlong=item.followAlong, evidenceQuote=evidence_quote)
-        findings[finding.id] = finding
-    return list(findings.values())
+        position += start
+        issue_code = item.issueCode or identity("query:", [normalized(suspect.question).casefold(),
+                                                          normalized(item.affectedVersions).casefold()])
+        prior = candidate.previous
+        end = position + len(suspect.quote)
+        before = article[max(0, position - ANCHOR_SIZE):position]
+        after = article[end:end + ANCHOR_SIZE]
+        needs_context = len(original_positions(article, suspect.quote)) > 1
+        location_key = [before, after, position] if needs_context else []
+        snapshot = prior if prior and issue_code == prior.issueCode else ProblemSnapshot(
+            key=identity("problem-", [article_key, suspect.quote, location_key, issue_code]),
+            quote=suspect.quote, before=before, after=after, question=suspect.question, issueCode=issue_code,
+            affectedVersions=item.affectedVersions, evidenceUrl=str(source.url), requiresContext=needs_context,
+        )
+        problems[finding.id] = CheckedProblem(finding, snapshot, position)
+    return list(problems.values()), valid
+
+
+def same_problem(problem: CheckedProblem, position: int, snapshot: ProblemSnapshot) -> bool:
+    return (problem.snapshot.issueCode == snapshot.issueCode
+            and problem.position < position + len(snapshot.quote)
+            and position < problem.position + len(problem.finding.quote))

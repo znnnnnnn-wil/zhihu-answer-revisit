@@ -1,6 +1,7 @@
 """Record installation-level confirmations for a concrete checked problem."""
 
 from contextlib import closing
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
@@ -27,11 +28,49 @@ class ConfirmationUpdate(BaseModel):
     confirmed: StrictBool
 
 
+class ProblemSnapshot(BaseModel):
+    key: str
+    quote: str
+    before: str
+    after: str
+    question: str
+    issueCode: str
+    affectedVersions: str
+    evidenceUrl: str
+    requiresContext: bool = False
+
+
+@dataclass(frozen=True)
+class ConfirmationLink:
+    key: str
+    snapshot: ProblemSnapshot | None = None
+    legacy_key: str | None = None
+
+
 def initialize_confirmations(path: Path):
     with closing(sqlite3.connect(path)) as database, database:
         database.execute("""CREATE TABLE IF NOT EXISTS problem_confirmations (
             problem_key TEXT NOT NULL, owner_hash TEXT NOT NULL,
             PRIMARY KEY (problem_key, owner_hash))""")
+        database.execute("""CREATE TABLE IF NOT EXISTS confirmed_problems (
+            article_key TEXT NOT NULL, problem_key TEXT NOT NULL, snapshot TEXT NOT NULL,
+            PRIMARY KEY (article_key, problem_key))""")
+
+
+def load_confirmed_problems(database_path: Path, source: str, limit: int) -> list[ProblemSnapshot]:
+    article = content_key(source)
+    if article is None or limit <= 0:
+        return []
+    with closing(sqlite3.connect(database_path)) as database:
+        rows = database.execute("""
+            SELECT problem.snapshot
+            FROM confirmed_problems AS problem
+            WHERE problem.article_key = ?
+              AND EXISTS (SELECT 1 FROM problem_confirmations AS vote WHERE vote.problem_key = problem.problem_key)
+            ORDER BY problem.problem_key
+            LIMIT ?
+        """, (article, limit)).fetchall()
+    return [ProblemSnapshot.model_validate_json(snapshot) for snapshot, in rows]
 
 
 def normalized(value):
@@ -46,18 +85,32 @@ def targets_for(state, source):
     targets = {}
     for group in state.groups:
         if group.confirmationKey:
-            targets["group:" + group.id] = identity("confirmation-", [article, group.confirmationKey])
-    for index, finding in enumerate(state.findings):
-        if finding.id not in members:
-            targets["finding:" + str(index)] = identity("confirmation-", [article, normalized(finding.quote),
-                normalized(finding.affectedVersions).casefold(), str(finding.evidenceUrl), normalized(finding.summary)])
+            targets["group:" + group.id] = ConfirmationLink(identity("confirmation-", [article, group.confirmationKey]))
+    findings = [(index, finding, identity("confirmation-", [article, normalized(finding.quote),
+                normalized(finding.affectedVersions).casefold(), str(finding.evidenceUrl), normalized(finding.summary)]))
+                for index, finding in enumerate(state.findings) if finding.id not in members]
+    occurrences = {}
+    for _, _, legacy_key in findings:
+        occurrences[legacy_key] = occurrences.get(legacy_key, 0) + 1
+    for index, finding, legacy_key in findings:
+        snapshot = state.confirmationProblems.get(finding.id)
+        if snapshot is None:
+            target = ConfirmationLink(legacy_key)
+        else:
+            # Earlier votes were stored without position. Attribute them only when
+            # there is a unique match and the underlying quote did not repeat.
+            stable_key = identity("problem-vote-", [article, snapshot.key])
+            compatible = occurrences[legacy_key] == 1 and not snapshot.requiresContext
+            target = ConfirmationLink(stable_key, snapshot, legacy_key if compatible else None)
+        targets["finding:" + str(index)] = target
     return targets
 
 
-def counts(database, target_id, problem_key, owner):
+def counts(database, target_id, target, owner):
     count, mine = database.execute(
-        "SELECT COUNT(*), COALESCE(MAX(owner_hash = ?), 0) FROM problem_confirmations WHERE problem_key = ?",
-        (owner, problem_key),
+        """SELECT COUNT(DISTINCT owner_hash), COALESCE(MAX(owner_hash = ?), 0)
+           FROM problem_confirmations WHERE problem_key IN (?, ?)""",
+        (owner, target.key, target.legacy_key),
     ).fetchone()
     return Confirmation(id=target_id, count=count, confirmed=bool(mine))
 
@@ -67,12 +120,12 @@ def create_router(database_path: Path):
 
     def snapshot(request, check_id):
         state, source = request.app.state.check_manager.confirmation_snapshot(check_id)
-        return targets_for(state, source)
+        return content_key(source), targets_for(state, source)
 
     @router.get("")
     def read_confirmations(check_id: str, request: Request, response: Response, owner: Owner):
         response.headers["Cache-Control"] = "private, no-store"
-        targets = snapshot(request, check_id)
+        _, targets = snapshot(request, check_id)
         owner_hash = sha256(owner.encode()).hexdigest()
         with closing(sqlite3.connect(database_path)) as database:
             return {"targets": [counts(database, key, value, owner_hash) for key, value in targets.items()]}
@@ -81,17 +134,27 @@ def create_router(database_path: Path):
     def update_confirmation(check_id: str, target_id: str, update: ConfirmationUpdate,
                             request: Request, response: Response, owner: Owner) -> Confirmation:
         response.headers["Cache-Control"] = "private, no-store"
-        targets = snapshot(request, check_id)
+        article, targets = snapshot(request, check_id)
         if target_id not in targets:
             raise HTTPException(404, "当前检查中没有这个问题，请重新检查。")
-        key, owner_hash = targets[target_id], sha256(owner.encode()).hexdigest()
+        target = targets[target_id]
+        owner_hash = sha256(owner.encode()).hexdigest()
         with closing(sqlite3.connect(database_path)) as database, database:
             database.execute("BEGIN IMMEDIATE")
+            if target.legacy_key is not None:
+                database.execute("""INSERT OR IGNORE INTO problem_confirmations
+                    SELECT ?, owner_hash FROM problem_confirmations WHERE problem_key = ?""",
+                    (target.key, target.legacy_key))
+                database.execute("DELETE FROM problem_confirmations WHERE problem_key = ?", (target.legacy_key,))
             if update.confirmed:
-                database.execute("INSERT OR IGNORE INTO problem_confirmations VALUES (?, ?)", (key, owner_hash))
+                database.execute("INSERT OR IGNORE INTO problem_confirmations VALUES (?, ?)", (target.key, owner_hash))
             else:
                 database.execute("DELETE FROM problem_confirmations WHERE problem_key = ? AND owner_hash = ?",
-                                 (key, owner_hash))
-            return counts(database, target_id, key, owner_hash)
+                                 (target.key, owner_hash))
+            if target.snapshot is not None:
+                database.execute("""INSERT OR IGNORE INTO confirmed_problems
+                    SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM problem_confirmations WHERE problem_key = ?)""",
+                    (article, target.key, target.snapshot.model_dump_json(), target.key))
+            return counts(database, target_id, target, owner_hash)
 
     return router

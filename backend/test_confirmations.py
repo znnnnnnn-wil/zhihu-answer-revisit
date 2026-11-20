@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from backend.analysis import Finding
 from backend.checks import CheckRequest
+from backend.confirmations import ProblemSnapshot, load_confirmed_problems
 from backend.main import create_app
 from backend.review import ReviewDecision, validate_groups
 from backend.test_review import group, record
@@ -35,12 +36,13 @@ class ConfirmationTests(unittest.TestCase):
         self.manager = self.app.state.check_manager
         stack.enter_context(patch.object(self.manager._executor, "submit"))
 
-    def task(self, findings=None, groups=None, source=SOURCE, phase="completed"):
+    def task(self, findings=None, groups=None, source=SOURCE, phase="completed", problems=None):
         request = CheckRequest(sourceUrl=source, segments=[{"id": "step", "text": "cooldown 10"}], automatic=False)
         state = self.manager.start(request)
         with self.manager._lock:
             self.manager._jobs[state.id].state = state.model_copy(update={
-                "phase": phase, "findings": findings or [finding()], "groups": groups or []})
+                "phase": phase, "findings": findings or [finding()], "groups": groups or [],
+                "confirmationProblems": problems or {}})
         return state.id
 
     def put(self, task, confirmed=True, owner=OWNER, target="finding:0"):
@@ -93,6 +95,58 @@ class ConfirmationTests(unittest.TestCase):
                                ({"affectedVersions": "PC 2.0+"}, 0)):
             retry = self.task(findings=[finding(**changes)])
             self.assertEqual(self.read(retry).json()["targets"][0]["count"], count)
+
+    def problem(self, key="stable-1", **changes):
+        problem = {"key": key, "quote": "cooldown 10", "before": "example ", "after": " seconds",
+                   "question": "when did the cooldown change", "issueCode": "play.cooldown:changed:1.8",
+                   "affectedVersions": "PC 1.8+", "evidenceUrl": "https://game.example/patch/1.8"}
+        return ProblemSnapshot(**(problem | changes))
+
+    def test_snapshot_and_confirmations_follow_article_and_stable_problem_key(self):
+        item = finding()
+        original = self.problem()
+        task = self.task(findings=[item], problems={item.id: original})
+        self.assertEqual(self.put(task).json()["count"], 1)
+        alias = "https://www.zhihu.com/question/99/answer/123"
+        self.assertEqual(load_confirmed_problems(self.path, alias, 20), [original])
+
+        refreshed = finding(summary="更新后的说明", suggestion="最新改法", evidenceUrl="https://game.example/current")
+        retry = self.task(findings=[refreshed], source=alias, problems={
+            refreshed.id: self.problem(question="同一问题的新措辞", evidenceUrl=str(refreshed.evidenceUrl)),
+        })
+        self.assertEqual(self.read(retry, owner="b" * 32).json()["targets"][0],
+                         {"id": "finding:0", "count": 1, "confirmed": False})
+        self.assertEqual(self.put(retry, owner="b" * 32).json()["count"], 2)
+        self.assertEqual(load_confirmed_problems(self.path, SOURCE, 20), [original])
+        other = self.task(findings=[item], source=SOURCE.replace("123", "456"), problems={item.id: original})
+        self.assertEqual(self.read(other).json()["targets"][0]["count"], 0)
+        self.assertEqual(load_confirmed_problems(self.path, SOURCE.replace("123", "456"), 20), [])
+        self.put(task, False)
+        self.put(retry, False, owner="b" * 32)
+        self.assertEqual(load_confirmed_problems(self.path, SOURCE, 20), [])
+
+    def test_unique_old_votes_are_moved_and_counted_once(self):
+        self.put(self.task())
+        item = finding()
+        problem = self.problem()
+        task = self.task(findings=[item], problems={item.id: problem})
+        self.assertEqual(self.read(task).json()["targets"][0]["count"], 1)
+        self.assertEqual(self.put(task).json()["count"], 1)
+        self.assertEqual(load_confirmed_problems(self.path, SOURCE, 20), [problem])
+        self.assertEqual(self.put(task, False).json()["count"], 0)
+
+    def test_old_votes_are_not_attributed_to_an_ambiguous_original_location(self):
+        self.put(self.task())
+        first = finding(offset=4)
+        second = finding(offset=20)
+        ambiguous = self.task(findings=[first, second], problems={
+            first.id: self.problem(key="first", requiresContext=True),
+            second.id: self.problem(key="second", requiresContext=True),
+        })
+        targets = self.read(ambiguous).json()["targets"]
+        self.assertEqual([target["count"] for target in targets], [0, 0])
+        self.put(ambiguous, target="finding:0")
+        self.assertEqual([problem.key for problem in load_confirmed_problems(self.path, SOURCE, 8)], ["first"])
 
     def test_reviewed_group_identity_survives_member_and_display_changes(self):
         first = [finding(), finding("wait 10")]
