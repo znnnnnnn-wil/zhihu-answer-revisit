@@ -1,11 +1,12 @@
 """整篇检查 API 与应用实例内的后台任务管理。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 import logging
 import os
+from pathlib import Path
 from threading import RLock
 from time import monotonic
 from typing import Annotated, Literal
@@ -17,14 +18,17 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import llm
 from .analysis import Finding, Segment
-from .article_check import (REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, Scan, article_windows, collect_sources,
-                            materialize_review, review_candidates, review_window, window_context)
+from .article_check import (REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, CheckedProblem, ReviewCandidate, Scan, Suspect,
+                            anchored_position, article_windows, collect_sources, materialize_review,
+                            original_positions, review_candidates, review_window, same_problem, window_context)
+from .confirmations import ProblemSnapshot, load_confirmed_problems, normalized
 from .evidence import Evidence
-from .source import ZhihuSource
+from .source import ZhihuSource, content_key
 from .grounding import IssueGroup
 
 
 logger = logging.getLogger(__name__)
+HISTORY_LIMIT = 20
 
 
 class CheckRequest(ZhihuSource):
@@ -71,13 +75,16 @@ class CheckState(BaseModel):
     unlocatedCandidates: int = 0
     incomplete: bool = False
     retryableWindows: int = 0
+    unverifiedConfirmations: int = 0
+    confirmationProblems: dict[str, ProblemSnapshot] = Field(default_factory=dict, exclude=True)
     checked: int = 0
     total: int
 
 
 @dataclass
 class WindowResult:
-    findings: list[Finding] = field(default_factory=list)
+    problems: list[CheckedProblem] = field(default_factory=list)
+    valid_history: set[str] = field(default_factory=set)
     unlocated: int = 0
     tutorial: bool = False
     insufficient: bool = False
@@ -93,16 +100,18 @@ class Job:
     key: str
     created: float
     windows: dict[int, WindowResult] = field(default_factory=dict)
+    history: list[ProblemSnapshot] = field(default_factory=list)
 
 
 FINISHED = {"completed", "skipped", "failed", "stopped"}
 
 
-def _key(request: CheckRequest, owner: str | None) -> str:
+def _key(request: CheckRequest, owner: str | None, history: list[ProblemSnapshot]) -> str:
     payload = request.model_dump(mode="json")
     parts = urlsplit(str(request.sourceUrl))
     payload["sourceUrl"] = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-    return sha256(json.dumps([owner, payload], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return sha256(json.dumps([owner, payload, [item.key for item in history]],
+                             sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def _locate(request: CheckRequest, body: str, position: int, quote: str) -> tuple[str, int | None] | None:
@@ -121,7 +130,8 @@ def _locate(request: CheckRequest, body: str, position: int, quote: str) -> tupl
 class CheckManager:
     """单个应用实例的内存任务与线程池；由应用 lifespan 创建和关闭。"""
 
-    def __init__(self, max_workers: int = 2, ttl: float = 30 * 60, capacity: int = 32):
+    def __init__(self, max_workers: int = 2, ttl: float = 30 * 60, capacity: int = 32,
+                 database_path: Path | None = None):
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="article-check")
         self._lock = RLock()
         self._jobs: dict[str, Job] = {}
@@ -129,6 +139,7 @@ class CheckManager:
         self._ttl = ttl
         self._capacity = capacity
         self._closed = False
+        self._database_path = database_path
 
     def close(self) -> None:
         with self._lock:
@@ -169,7 +180,9 @@ class CheckManager:
         return job
 
     def start(self, request: CheckRequest, owner: str | None = None) -> CheckState:
-        key = _key(request, owner)
+        history = (load_confirmed_problems(self._database_path, str(request.sourceUrl), HISTORY_LIMIT + 1)
+                   if self._database_path is not None else [])
+        key = _key(request, owner, history)
         with self._lock:
             if self._closed:
                 raise HTTPException(503, "检查服务正在关闭，请稍后重试。")
@@ -193,13 +206,13 @@ class CheckManager:
                 state = previous.state.model_copy(deep=True, update={
                     "id": identity, "phase": "checking", "message": "正在补查未完成的正文…", "retryableWindows": 0,
                 })
-                job = Job(state, request, key, monotonic(), previous.windows.copy())
+                job = Job(state, request, key, monotonic(), previous.windows.copy(), history)
             else:
                 classify = request.automatic
                 state = CheckState(id=identity, phase="classifying" if classify else "checking",
                                    message="正在判断文章是否为教程…" if classify else "正在准备核查…",
                                    total=sum(1 for _ in article_windows(request.article)))
-                job = Job(state, request, key, monotonic())
+                job = Job(state, request, key, monotonic(), history=history)
             self._jobs[state.id] = job
             self._pending.add(state.id)
             try:
@@ -247,11 +260,23 @@ class CheckManager:
         reviewer = llm.review_settings(settings)
         secret = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()
         body = request.article
+        article_key = content_key(str(request.sourceUrl))
+        assert article_key is not None
         context = request.model_dump(include={"title", "errorReport", "targetEnvironment"}, exclude_none=True)
         windows = job.windows.copy()
         checked = sum(window.completed for window in windows.values())
         failures = []
         sources_by_question = {}
+        pending_history = {item.key for item in job.history[HISTORY_LIMIT:]}
+        previous_positions = {}
+        for item in job.history[:HISTORY_LIMIT]:
+            positions = original_positions(body, item.quote)
+            if not positions and not request.omittedCharacters:
+                continue
+            pending_history.add(item.key)
+            position = anchored_position(body, item, positions)
+            if position is not None:
+                previous_positions[item.key] = (item, position)
 
         def get_sources(suspect):
             if not self._update(identity):
@@ -267,39 +292,63 @@ class CheckManager:
                     return
                 current_context = {**context, **window_context(body, start, text)}
                 result = WindowResult()
+                window_history = {}
+                for item, position in previous_positions.values():
+                    if start <= position and position + len(item.quote) <= start + len(text):
+                        local_position = position - start
+                        key = (local_position, item.quote, normalized(item.question).casefold())
+                        suspect = Suspect(quote=item.quote, question=item.question, referenceUrl=item.evidenceUrl)
+                        window_history.setdefault(key, []).append(ReviewCandidate(suspect, local_position, item))
+                candidates = []
+                failed = False
                 try:
                     scan = llm.model_response(Scan, settings, SCAN_PROMPT, {**current_context, "text": text}, timeout=45)
                     result.tutorial = scan.isTutorial
                     if not request.automatic or scan.isTutorial:
                         matches, missing, truncated = review_candidates(text, scan.suspects)
                         result.limited = truncated or len(scan.suspects) == SCAN_LIMIT
-                        locations = {(position, suspect.quote): _locate(request, body, start + position, suspect.quote)
-                                     for suspect, position in matches}
-                        candidates = [(suspect, position) for suspect, position in matches
-                                      if locations[position, suspect.quote] is not None]
-                        result.unlocated = missing + len(matches) - len(candidates)
-                        for begin in range(0, len(candidates), REVIEW_BATCH_SIZE):
-                            if not self._update(identity, phase="checking", message="正在查找资料并复核版本问题…"):
-                                return
-                            batch = candidates[begin:begin + REVIEW_BATCH_SIZE]
-                            tasks = []
-                            for suspect, _ in batch:
-                                key = (suspect.question.strip().casefold(), suspect.quote, suspect.referenceUrl)
-                                if key not in sources_by_question:
-                                    sources_by_question[key] = executor.submit(get_sources, suspect)
-                                tasks.append(sources_by_question[key])
-                            sources = [task.result() for task in tasks]
-                            if not self._update(identity):
-                                return
-                            decision = review_window(text, current_context, batch, sources, reviewer)
-                            reviewed = materialize_review(decision, batch, sources, lambda position, quote: locations[position, quote])
-                            result.findings.extend(reviewed)
-                            result.reviewed = True
-                            result.insufficient |= (decision.insufficientEvidence or any(not items for items in sources)
-                                                    or len(reviewed) < len(decision.findings))
+                        result.unlocated = missing
+                        for suspect, position in matches:
+                            key = (position, suspect.quote, normalized(suspect.question).casefold())
+                            candidates.extend(window_history.pop(key, []) or [ReviewCandidate(suspect, position)])
                 except HTTPException as error:
-                    logger.warning("Article check window %s failed (%s)", start, type(error).__name__)
+                    logger.warning("Article scan window %s failed (%s)", start, type(error).__name__)
                     failures.append(error)
+                    failed = True
+                candidates.extend(item for items in window_history.values() for item in items)
+                locations = {(item.position, item.suspect.quote): _locate(
+                    request, body, start + item.position, item.suspect.quote) for item in candidates}
+                candidates = [item for item in candidates if locations[item.position, item.suspect.quote] is not None]
+                result.unlocated += sum(location is None for location in locations.values())
+                try:
+                    for begin in range(0, len(candidates), REVIEW_BATCH_SIZE):
+                        if not self._update(identity, phase="checking", message="正在查找资料并复核版本问题…"):
+                            return
+                        batch = candidates[begin:begin + REVIEW_BATCH_SIZE]
+                        tasks = []
+                        for candidate in batch:
+                            suspect = candidate.suspect
+                            key = (suspect.question.strip().casefold(), suspect.quote, suspect.referenceUrl)
+                            if key not in sources_by_question:
+                                sources_by_question[key] = executor.submit(get_sources, suspect)
+                            tasks.append(sources_by_question[key])
+                        sources = [task.result() for task in tasks]
+                        if not self._update(identity):
+                            return
+                        decision = review_window(text, current_context, batch, sources, reviewer)
+                        reviewed, still_valid = materialize_review(decision, batch, sources, lambda pos, quote: locations[pos, quote],
+                                                                  article=body, article_key=article_key, start=start)
+                        result.problems.extend(reviewed)
+                        result.valid_history.update(still_valid)
+                        result.reviewed = True
+                        result.insufficient |= (decision.insufficientEvidence or any(not items for items in sources)
+                                                or len(reviewed) < len(decision.findings))
+                except HTTPException as error:
+                    logger.warning("Article review window %s failed (%s)", start, type(error).__name__)
+                    if not failed:
+                        failures.append(error)
+                    failed = True
+                if failed:
                     if previous is None or not previous.reviewed or result.reviewed:
                         windows[start] = result
                     continue
@@ -310,15 +359,29 @@ class CheckManager:
                     return
         results = [windows[start] for start in sorted(windows)]
         if failures and checked == 0 and not any(result.reviewed for result in results):
-            raise failures[0]
+            self._update(identity, phase="failed", message=str(failures[0].detail),
+                         unverifiedConfirmations=len(pending_history))
+            return
         tutorial_found = any(result.tutorial for result in results)
-        if request.automatic and not tutorial_found and not failures and not request.omittedCharacters:
+        if request.automatic and not tutorial_found and not failures and not request.omittedCharacters and not pending_history:
             self._update(identity, phase="skipped", message="未识别为软件技术教程，已跳过自动检查。")
             return
         incomplete = bool(failures or request.omittedCharacters or any(result.limited for result in results))
         message = "部分正文未完成检查。" if incomplete else "版本检查已完成。"
+        valid_history = {key for result in results for key in result.valid_history}
+        contradicted = [previous_positions[key] for key in valid_history]
+        merged = []
+        for item in (problem for result in results for problem in result.problems):
+            if any(same_problem(item, pos, old) for old, pos in contradicted):
+                continue
+            if any(same_problem(item, kept.position, kept.snapshot) for kept in merged):
+                continue
+            prior = next((old for old, pos in previous_positions.values() if same_problem(item, pos, old)), None)
+            merged.append(replace(item, snapshot=prior) if prior else item)
         self._update(identity, windows=windows, phase="completed", message=message,
-                     findings=[finding for result in results for finding in result.findings],
+                     findings=[item.finding for item in merged],
+                     confirmationProblems={item.finding.id: item.snapshot for item in merged},
+                     unverifiedConfirmations=len(pending_history - {item.snapshot.key for item in merged} - valid_history),
                      insufficientEvidence=any(result.insufficient for result in results),
                      unlocatedCandidates=sum(result.unlocated for result in results), incomplete=incomplete,
                      retryableWindows=len(failures) if request.automatic else 0)

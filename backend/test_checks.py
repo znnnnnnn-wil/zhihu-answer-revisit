@@ -118,6 +118,74 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(state["insufficientEvidence"])
         self.assertEqual(state["findings"], [])
 
+    def test_confirmed_issue_is_rechecked_and_merged_for_the_next_reader(self):
+        quote = "display.run_legacy()"
+        issue = "display.run_legacy:removed:2.0"
+        question = "Display run_legacy removal"
+        data = {**payload(0), "text": "Display 教程\n\n" + quote}
+        first_owner, second_owner = "a" * 32, "b" * 32
+        stage = "record"
+        original = Evidence(url="https://display.example/original", excerpt="Legacy method removed in 2.0.")
+        current = Evidence(url="https://display.example/current", excerpt="Use run_current() in 2.0.")
+        valid = Evidence(url="https://display.example/valid", excerpt="The legacy method works in the selected environment.")
+        self.fetch.side_effect = lambda item, *args, **kwargs: make_record(item, "fetched")
+
+        def model(_base, _key, _name, _prompt, parameters, **kwargs):
+            if "candidates" not in parameters:
+                suspects = {"record": [{"quote": quote, "question": question}],
+                            "merge": [{"quote": "run_legacy()", "question": "another phrasing"}]}
+                return {"isTutorial": stage != "recover", "suspects": suspects.get(stage, [])}
+            candidates = parameters["candidates"]
+            prior = [row for row in candidates if "previousIssue" in row]
+            if stage != "record":
+                self.assertEqual(len(prior), 1)
+                self.assertEqual(prior[0]["previousIssue"]["issueCode"], issue)
+            if stage in {"valid", "unverified"}:
+                row = prior[0]
+                source = next(item for item in row["sources"] if item["url"] == str(valid.url))
+                return {"findings": [], "insufficientEvidence": stage == "unverified",
+                        "stillValid": [{"candidate": row["candidate"], "sourceId": source["id"],
+                                        "evidenceQuote": valid.excerpt if stage == "valid" else "made up"}]}
+            source = original if stage == "record" else current
+            return {"insufficientEvidence": False, "findings": [
+                {"candidate": row["candidate"], "needsUpdate": True, "issueCode": issue,
+                 "sourceId": next(item["id"] for item in row["sources"] if item["url"] == str(source.url)),
+                 "summary": "旧调用已移除" if stage == "record" else "Display 2.0 修改调用",
+                 "affectedVersions": "Display 2.0+", "suggestion": "使用新调用" if stage == "record" else "display.run_current()"}
+                for row in candidates]}
+
+        self.classify.side_effect = model
+        find_count = lambda state: self.client.get(f"/api/checks/{state['id']}/confirmations",
+                                                  headers={"X-Revisit-Owner": second_owner}).json()["targets"]
+        with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": "fixture"}):
+            self.search.return_value = [original]
+            first = self.start(data, owner=first_owner)
+            endpoint = f"/api/checks/{first['id']}/confirmations/finding:0"
+            for _ in range(2):
+                response = self.client.put(endpoint, json={"confirmed": True}, headers={"X-Revisit-Owner": first_owner})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["count"], 1)
+            self.search.return_value = [current]
+            for stage in ("merge", "recover"):
+                with self.subTest(stage=stage):
+                    state = self.start({**data, "title": stage}, owner=second_owner)
+                    self.assertEqual(len(state["findings"]), 1)
+                    self.assertNotIn("confirmationProblems", state)
+                    self.assertEqual(state["findings"][0]["evidenceUrl"], str(current.url))
+                    self.assertEqual(state["findings"][0]["suggestion"], "display.run_current()")
+                    self.assertEqual(state["unverifiedConfirmations"], 0)
+                    self.assertEqual(find_count(state), [{"id": "finding:0", "count": 1, "confirmed": False}])
+            self.search.return_value = [valid]
+            for stage, count in (("valid", 0), ("unverified", 1)):
+                with self.subTest(stage=stage):
+                    state = self.start({**data, "title": stage}, owner=second_owner)
+                    self.assertEqual(state["findings"], [])
+                    self.assertEqual(state["unverifiedConfirmations"], count)
+            stage = "edited"
+            state = self.start({**data, "text": "Display 教程\n\ndisplay.run_current()"}, owner=second_owner)
+            self.assertEqual(state["findings"], [])
+            self.assertEqual(state["unverifiedConfirmations"], 0)
+
     def test_review_rejects_list_append_and_preserves_each_confirmed_code_location(self):
         old = "df = df.append(new_rows)"
         ordinary = "result_list.append(combined)"

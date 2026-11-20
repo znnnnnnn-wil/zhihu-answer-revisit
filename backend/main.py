@@ -18,7 +18,7 @@ def create_app(database_path: Path) -> FastAPI:
     async def lifespan(app: FastAPI):
         initialize_database(database_path)
         initialize_confirmations(database_path)
-        manager = CheckManager()
+        manager = CheckManager(database_path=database_path)
         app.state.check_manager = manager
         try:
             yield
