@@ -58,7 +58,7 @@ test('侧栏等待复核结束后按原文位置计数，不合并旧分组', as
   await panel.readCheck();
   assert.equal(panel.findings.value.length, 4);
   assert.equal(panel.checkStatus.value, '有 4 处内容可能需要更新。');
-  assert.equal(h.calls.some(message => message.type === 'confirmation-read'), false);
+  assert.equal(h.calls.some(message => message.type === 'confirmation-read' && message.id === 'task'), true);
   for (const phase of ['classifying', 'checking', 'stopped', 'failed']) {
     state = { ...state, phase, groups: [] };
     await panel.readCheck();
@@ -75,10 +75,11 @@ test('未复核的版本候选只影响资料不足状态，不出现提醒', as
     ? Promise.resolve({ url, serviceUrl: A, state }) : send(tabId, message);
   const panel = await view('entrypoints/sidepanel/App.vue', h);
   assert.equal(panel.findings.value.length, 0);
-  state = { ...state, phase: 'completed', reviewMessage: '版本复核超时。' };
+  state = { ...state, phase: 'completed', reviewMessage: '版本复核超时。', unverifiedConfirmations: 1 };
   await panel.readCheck();
   assert.equal(panel.findings.value.length, 0);
-  assert.equal(panel.checkStatus.value, '参考资料不足，暂时无法判断是否需要更新。');
+  assert.equal(panel.checkStatus.value, '参考资料不足，暂时无法判断是否需要更新。有历史反馈本次未能核实。');
+  assert.equal(h.calls.some(message => message.type === 'confirmation-read'), false);
   state = { ...state, incomplete: true, factChecks: [] };
   await panel.readCheck();
   assert.match(panel.checkStatus.value, /只检查了部分正文/);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { A, B, finding, url, defer, flush, harness, load, legacyPanel } from './helpers/runtime.mjs';
+import { A, B, finding, url, defer, flush, harness, load, legacyPanel, view } from './helpers/runtime.mjs';
 
 function fixture() {
   const h = harness();
@@ -12,6 +12,50 @@ function fixture() {
     ? { url, serviceUrl: h.store.backendUrl, state } : original(tab, message);
   return { h, setState(value) { state = { ...state, ...value }; } };
 }
+
+test('本轮复核的卡片展示当前改法和历史确认数，读取失败可重试', async () => {
+  const { h, setState } = fixture();
+  const current = { ...finding, id: 'merged', suggestion: '本次复核的改法', evidenceUrl: 'https://docs.example/current' };
+  setState({ findings: [current], groups: [] });
+  const writes = [];
+  const targetId = 'finding:0';
+  let available = false;
+  let reads = 0;
+  h.browser.runtime.sendMessage = async message => {
+    if (message.type === 'confirmation-read') {
+      reads++;
+      if (!available) throw new Error('临时断线');
+      return { targets: [{ id: targetId, count: 2, confirmed: false }] };
+    }
+    if (message.type === 'confirmation-set') {
+      writes.push(message);
+      return { id: targetId, count: message.confirmed ? 3 : 2, confirmed: message.confirmed };
+    }
+    return { corrections: [] };
+  };
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  assert.equal(panel.findingCards.value.length, 1);
+  assert.equal(panel.findingCards.value[0].targetId, targetId);
+  assert.equal(panel.findingCards.value[0].item.suggestion, current.suggestion);
+  assert.equal(panel.findingCards.value[0].item.evidenceUrl, current.evidenceUrl);
+  assert.match(panel.confirmationStatus.value, /暂时无法读取/);
+  assert.equal(reads, 1);
+
+  available = true;
+  await panel.refreshConfirmations();
+  assert.equal(panel.confirmationStatus.value, '');
+  assert.equal(reads, 2);
+  assert.equal(panel.confirmations.value[targetId].count, 2);
+  await panel.toggleConfirmation(targetId);
+  assert.equal(panel.confirmations.value[targetId].count, 3);
+  assert.equal(panel.confirmations.value[targetId].confirmed, true);
+  await panel.toggleConfirmation(targetId);
+  assert.equal(panel.confirmations.value[targetId].count, 2);
+  assert.equal(panel.confirmations.value[targetId].confirmed, false);
+  assert.equal(panel.findingCards.value.length, 1);
+  assert.equal(writes.length, 2);
+  assert.ok(writes.every(message => message.id === 'task' && message.targetId === targetId));
+});
 
 test('问题卡读取确认数，重复点击只保存一次，撤回后计数减少且卡片保留', async () => {
   const { h } = fixture();

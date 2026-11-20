@@ -110,7 +110,8 @@ export function usePageSession(client = browser) {
     factChecks.value = state?.phase === 'completed' ? state.factChecks ?? [] : [];
     checkId.value = state?.id ?? '';
     busy.value = checking;
-    checkStatus.value = describeCheck(state);
+    const unverified = state?.unverifiedConfirmations ?? 0;
+    checkStatus.value = describeCheck(state) + (unverified > 0 ? '有历史反馈本次未能核实。' : '');
   }
 
   async function selectFact(marker: unknown) {

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { shallowRef } from 'vue';
+import { computed, shallowRef } from 'vue';
 import { browser } from 'wxt/browser';
 import { safeLink } from '../../src/sidepanel/safe-link';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
 import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
 import { useCorrections } from '../../src/sidepanel/use-corrections';
+import { useConfirmations } from '../../src/sidepanel/use-confirmations';
 import type { Finding } from '../../src/types';
 
 const session = usePageSession();
@@ -19,6 +20,10 @@ const {
 const {
   selectedCorrection, locationError, unlocatedFinding, locateFinding,
 } = useCorrections(session, browser, false);
+const {
+  confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation,
+} = useConfirmations(session);
+const findingCards = computed(() => findings.value.map((item, index) => ({ item, targetId: 'finding:' + index })));
 const copyStatus = shallowRef<{ finding: Finding; message: string }>();
 
 function onFindingCardClick(finding: Finding) {
@@ -100,9 +105,13 @@ async function copySuggestion(finding: Finding) {
         </div>
       </details>
 
-      <section v-if="findings.length">
+      <section v-if="findingCards.length">
         <h2>版本提醒</h2>
-        <article v-for="(item, index) in findings" :key="item.id ?? index"
+        <div v-if="confirmationStatus" class="notice" role="status">
+          <p>{{ confirmationStatus }}</p>
+          <button class="reload" type="button" @click="refreshConfirmations">重试读取确认</button>
+        </div>
+        <article v-for="{ item, targetId } in findingCards" :key="item.id ?? targetId"
           class="card finding-card" @click="onFindingCardClick(item)">
           <p class="follow-along"><strong>跟做判断</strong> {{ item.followAlong ?? '先核对你使用的版本。符合下方的受影响条件时，按建议修改这一步。' }}</p>
           <button class="item link finding-title" type="button" :aria-label="'定位原文：' + item.summary"
@@ -121,6 +130,14 @@ async function copySuggestion(finding: Finding) {
             <blockquote>{{ item.evidenceQuote }}</blockquote>
           </template>
           <a v-if="safeLink(item.evidenceUrl)" :href="safeLink(item.evidenceUrl)" target="_blank" rel="noopener noreferrer" @click.stop>查看参考来源 ↗</a>
+          <div v-if="confirmations[targetId]" class="reader-confirmation">
+            <div class="row">
+              <span class="field-label">{{ confirmations[targetId].count }} 次读者确认</span>
+              <button type="button" :aria-pressed="confirmations[targetId].confirmed" :disabled="confirming !== null"
+                @click.stop="toggleConfirmation(targetId)">{{ confirming === targetId ? '正在保存…' : confirmations[targetId].confirmed ? '已确认，撤回' : '我也遇到了' }}</button>
+            </div>
+            <p v-if="confirmationErrors[targetId]" class="field-label" role="status">{{ confirmationErrors[targetId] }}</p>
+          </div>
         </article>
       </section>
     </template>
@@ -172,6 +189,10 @@ a { color: #1c57ca; font-size: 12px; }
 .follow-along { margin-bottom: 8px; color: #274a75; }
 .follow-along strong { margin-right: 4px; }
 .copy-suggestion { font-size: 12px; }
+.reader-confirmation { border-top: 1px solid #e0e7f1; margin-top: 10px; padding-top: 8px; }
+.reader-confirmation .row { align-items: center; flex-wrap: wrap; gap: 6px; }
+.reader-confirmation button { font-size: 12px; }
+.reader-confirmation p { margin-top: 6px; }
 .finding-card { cursor: pointer; }
 .finding-card:hover, .finding-card:focus-within { border-color: #9fbaf0; }
 .finding-title { color: inherit; background: transparent; }

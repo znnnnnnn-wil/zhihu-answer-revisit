@@ -64,11 +64,9 @@ export function useConfirmations(session: PageSession, client = browser) {
 
   session.onReset(reset);
   session.onAnalysisStart(reset);
-  session.onPageLoaded(() => refreshConfirmations());
-  watch([session.checkId, session.busy], () => {
-    reset();
+  watch([session.checkId, session.busy, session.findings, session.groups], ([id, busy], [previousId, wasBusy]) => {
+    if (id !== previousId || busy !== wasBusy) reset();
     void refreshConfirmations();
   });
-  watch([session.findings, session.groups], () => { void refreshConfirmations(); });
   return { confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation };
 }
