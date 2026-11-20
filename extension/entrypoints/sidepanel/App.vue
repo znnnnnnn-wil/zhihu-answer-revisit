@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue';
+import { computed } from 'vue';
 import { browser } from 'wxt/browser';
 import { safeLink } from '../../src/sidepanel/safe-link';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
@@ -24,20 +24,9 @@ const {
   confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation,
 } = useConfirmations(session);
 const findingCards = computed(() => findings.value.map((item, index) => ({ item, targetId: 'finding:' + index })));
-const copyStatus = shallowRef<{ finding: Finding; message: string }>();
 
 function onFindingCardClick(finding: Finding) {
   if (window.getSelection()?.isCollapsed !== false) void locateFinding(finding);
-}
-
-async function copySuggestion(finding: Finding) {
-  let message = '已复制改法。';
-  try {
-    await navigator.clipboard.writeText(finding.suggestion);
-  } catch {
-    message = '复制失败，请选中改法后手动复制。';
-  }
-  copyStatus.value = { finding, message };
 }
 </script>
 
@@ -113,17 +102,12 @@ async function copySuggestion(finding: Finding) {
         </div>
         <article v-for="{ item, targetId } in findingCards" :key="item.id ?? targetId"
           class="card finding-card" @click="onFindingCardClick(item)">
-          <p class="follow-along"><strong>跟做判断</strong> {{ item.followAlong ?? '先核对你使用的版本。符合下方的受影响条件时，按建议修改这一步。' }}</p>
           <button class="item link finding-title" type="button" :aria-label="'定位原文：' + item.summary"
             title="定位原文" @click.stop="locateFinding(item)"><strong>{{ item.summary }}</strong></button>
           <p class="versions">受影响版本 · {{ item.affectedVersions }}</p>
           <blockquote>{{ item.quote }}</blockquote>
-          <div class="row">
-            <p class="field-label">修改建议</p>
-            <button class="link copy-suggestion" type="button" @click.stop="copySuggestion(item)">复制改法</button>
-          </div>
+          <p class="field-label">修改建议</p>
           <pre>{{ item.suggestion }}</pre>
-          <p v-if="copyStatus?.finding === item" class="field-label" role="status">{{ copyStatus.message }}</p>
           <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
           <template v-if="item.evidenceQuote">
             <p class="field-label">来源摘录</p>
@@ -186,9 +170,6 @@ a { color: #1c57ca; font-size: 12px; }
 .settings { margin-left: auto; font-size: 12px; }
 .selected { border-color: #9fbaf0; }
 .item { display: grid; gap: 5px; width: 100%; text-align: left; white-space: normal; }
-.follow-along { margin-bottom: 8px; color: #274a75; }
-.follow-along strong { margin-right: 4px; }
-.copy-suggestion { font-size: 12px; }
 .reader-confirmation { border-top: 1px solid #e0e7f1; margin-top: 10px; padding-top: 8px; }
 .reader-confirmation .row { align-items: center; flex-wrap: wrap; gap: 6px; }
 .reader-confirmation button { font-size: 12px; }
