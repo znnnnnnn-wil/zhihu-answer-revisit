@@ -8,6 +8,7 @@ import type { PageContent, SharedCorrection } from '../src/protocol';
 import '../src/markers.css';
 
 const markerSelector = '[data-zhihu-revisit-marker]';
+const automaticRetryDelay = 3000;
 
 type CheckedTarget = { target: HTMLElement; runIndex: number };
 
@@ -56,9 +57,11 @@ export default defineContentScript({
     let autoEnabled = false;
     let automaticRun = false;
     let automaticBody: string | undefined;
+    let automaticRetried = false;
     let serviceUrl = DEFAULT_BACKEND_URL;
     let renderTimer: number | undefined;
     let automaticTimer: number | undefined;
+    let retryTimer: number | undefined;
     let disposed = false;
     let pageHidden = false;
     let checkTargets = new Map<string, CheckedTarget>();
@@ -75,11 +78,61 @@ export default defineContentScript({
       }));
       render();
       void sendRuntimeMessage({ type: 'check-updated' }).catch(() => {});
+      scheduleRetry();
     });
 
     function canAutomaticallyCheck() {
       return !disposed && !pageHidden && autoEnabled && (!checks.state() || automaticRun)
         && !!serviceUrl && isZhihuContent(location.href);
+    }
+
+    function cancelRetry() {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+
+    function canRetry() {
+      const state = checks.state();
+      return canAutomaticallyCheck() && automaticRun && !automaticRetried
+        && state?.phase === 'completed' && (state.retryableWindows ?? 0) > 0;
+    }
+
+    function scheduleRetry() {
+      if (retryTimer !== undefined || !canRetry()) return;
+      const url = location.href;
+      const run = checks.run();
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        if (canRetry() && url === location.href && run === checks.run()) checkAutomatically(url, true);
+      }, automaticRetryDelay);
+    }
+
+    function checkAutomatically(url: string, retry = false) {
+      const targets = new Map<string, CheckedTarget>();
+      const page = extractPage(url, targets);
+      if (!page.segments.length) return;
+      const title = page.title.slice(0, 500);
+      const text = page.segments.map(segment => segment.text).join('\n\n');
+      const body = JSON.stringify([title, text, page.omittedCharacters]);
+      const current = checks.state();
+      const sameBody = current && body === automaticBody;
+      if (retry && !sameBody) {
+        scheduleAutomaticCheck();
+        return;
+      }
+      checkTargets = targets;
+      checkSegments = page.segments;
+      if (sameBody && !retry) {
+        render();
+        scheduleRetry();
+        return;
+      }
+      cancelRetry();
+      automaticRetried = retry;
+      automaticBody = body;
+      automaticRun = true;
+      void checks.start({ sourceUrl: page.url, title, text,
+        automatic: true, omittedCharacters: page.omittedCharacters }, serviceUrl, retry ? current : undefined);
     }
 
     function scheduleAutomaticCheck(bodyChanged = false) {
@@ -91,24 +144,7 @@ export default defineContentScript({
       automaticTimer = window.setTimeout(() => {
         automaticTimer = undefined;
         if (!canAutomaticallyCheck() || url !== location.href || backend !== serviceGeneration) return;
-        const targets = new Map<string, CheckedTarget>();
-        const page = extractPage(url, targets);
-        if (!page.segments.length) return;
-        const title = page.title.slice(0, 500);
-        const text = page.segments.map(segment => segment.text).join('\n\n');
-        const body = JSON.stringify([title, text, page.omittedCharacters]);
-        if (checks.state() && body === automaticBody) {
-          checkTargets = targets;
-          checkSegments = page.segments;
-          render();
-          return;
-        }
-        automaticBody = body;
-        automaticRun = true;
-        checkTargets = targets;
-        checkSegments = page.segments;
-        void checks.start({ sourceUrl: page.url, title, text,
-          automatic: true, omittedCharacters: page.omittedCharacters }, serviceUrl);
+        checkAutomatically(url);
       }, 1200);
     }
 
@@ -144,6 +180,7 @@ export default defineContentScript({
       pageUrl = location.href;
       diagnosisSelection = '';
       automaticRun = false;
+      cancelRetry();
       checks.reset();
       clearTimeout(automaticTimer);
       automaticTimer = undefined;
@@ -177,6 +214,7 @@ export default defineContentScript({
     ctx.addEventListener(window, 'wxt:locationchange', updateUrl);
     ctx.addEventListener(window, 'pagehide', () => {
       pageHidden = true;
+      cancelRetry();
       clearTimeout(automaticTimer);
       automaticTimer = undefined;
       if (isActiveCheck(checks.state())) checks.reset();
@@ -193,6 +231,7 @@ export default defineContentScript({
       observer.disconnect();
       clearTimeout(renderTimer);
       clearTimeout(automaticTimer);
+      cancelRetry();
       checks.reset();
       renderCorrections([], () => {});
     });
@@ -214,6 +253,7 @@ export default defineContentScript({
         const current = message.url === location.href && message.serviceUrl === serviceUrl && message.run === checks.run();
         if (current) {
           automaticRun = false;
+          cancelRetry();
           checks.stop();
         }
         respond({ stopped: current });
@@ -224,6 +264,7 @@ export default defineContentScript({
         const page = extractPage(location.href, targets);
         if (!page.segments.length) { respond({ started: false, error: '暂未读取到正文。请展开回答后重试。' }); return; }
         automaticRun = false;
+        cancelRetry();
         checkTargets = targets;
         checkSegments = page.segments;
         const text = page.segments.map(segment => segment.text).join('\n\n');
@@ -258,8 +299,9 @@ export default defineContentScript({
     ctx.onInvalidated(() => browser.runtime.onMessage.removeListener(listener));
     async function reloadService() {
       const request = ++serviceGeneration;
-      checks.reset();
       automaticRun = false;
+      cancelRetry();
+      checks.reset();
       clearTimeout(automaticTimer);
       automaticTimer = undefined;
       serviceUrl = '';
@@ -278,9 +320,12 @@ export default defineContentScript({
       if (changes[AUTO_CHECK_KEY]) {
         autoEnabled = changes[AUTO_CHECK_KEY].newValue !== false;
         if (autoEnabled) scheduleAutomaticCheck();
-        else if (automaticRun && isActiveCheck(checks.state())) {
-          automaticBody = undefined;
-          checks.stop();
+        else {
+          cancelRetry();
+          if (automaticRun && isActiveCheck(checks.state())) {
+            automaticBody = undefined;
+            checks.stop();
+          }
         }
       }
     };
