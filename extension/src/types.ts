@@ -119,6 +119,7 @@ export interface CheckState extends AnalysisResult {
   reviewMessage?: string | null;
   insufficientEvidence?: boolean;
   unlocatedCandidates?: number;
+  unverifiedConfirmations?: number;
   incomplete?: boolean;
   retryableWindows?: number;
   factChecks?: FactCheck[] | null;
