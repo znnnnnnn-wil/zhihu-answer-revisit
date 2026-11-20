@@ -48,6 +48,8 @@ class Finding(BaseModel):
     affectedVersions: str = Field(min_length=1, max_length=200)
     suggestion: str = Field(min_length=1, max_length=2000)
     evidenceUrl: HttpUrl
+    followAlong: str | None = Field(default=None, max_length=160)
+    evidenceQuote: str | None = Field(default=None, max_length=400)
 
     @computed_field
     @property

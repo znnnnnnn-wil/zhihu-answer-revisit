@@ -85,7 +85,9 @@ class CheckTests(unittest.TestCase):
         self.search.return_value = [source]
         verdict = {"candidate": 0, "needsUpdate": True, "sourceId": make_record(source, "search").id,
                    "summary": "旧元素定位方法已移除", "affectedVersions": "Selenium 4.3+",
-                   "suggestion": "使用 driver.find_element(By.ID, 'submit')，导入 By。"}
+                   "suggestion": "使用 driver.find_element(By.ID, 'submit')，导入 By。",
+                   "followAlong": "使用 Selenium 4.3 及以上时，先替换这一行。",
+                   "evidenceQuote": "Older locator methods were removed."}
         self.classify.side_effect = [
             {"isTutorial": True, "suspects": [{"quote": quote, "question": "Selenium find_element_by_id removed version"}]},
             {"findings": [verdict], "insufficientEvidence": False},
@@ -98,6 +100,8 @@ class CheckTests(unittest.TestCase):
         finding = state["findings"][0]
         self.assertEqual((finding["quote"], finding["offset"]), (quote, body.index(quote) + 1))
         self.assertEqual(finding["evidenceUrl"], str(source.url))
+        self.assertEqual(finding["followAlong"], verdict["followAlong"])
+        self.assertEqual(finding["evidenceQuote"], source.excerpt)
         self.assertEqual([call.args[2] for call in self.classify.call_args_list], ["fixture", "reviewer"])
         self.assertEqual(self.classify.call_args.args[4]["text"], body)
         self.assertTrue(self.search.call_args.kwargs["open_search"])
@@ -135,11 +139,15 @@ class CheckTests(unittest.TestCase):
             self.assertEqual([row["quote"] for row in data["candidates"]], [old, ordinary, old])
             return {"findings": [{"candidate": index, "needsUpdate": True, "sourceId": make_record(source, "search").id,
                                   "summary": "DataFrame.append 已移除", "affectedVersions": "pandas 2.0+",
-                                  "suggestion": "改用 pd.concat"} for index in (0, 2)], "insufficientEvidence": False}
+                                  "suggestion": "改用 pd.concat", "followAlong": ["不是字符串"],
+                                  "evidenceQuote": "来源里没有这句。"} for index in (0, 2)], "insufficientEvidence": False}
         self.classify.side_effect = model
         with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": "fixture"}):
             state = self.start(payload(segments=segments, automatic=False))
         self.assertEqual(state["phase"], "completed")
+        for finding in state["findings"]:
+            self.assertIsNone(finding["followAlong"])
+            self.assertIsNone(finding["evidenceQuote"])
         self.assertEqual([item["segmentId"] for item in state["findings"]], ["first", "last"])
         self.assertEqual(state["groups"], [])
         self.assertEqual(self.classify.call_count, 2)

@@ -38,6 +38,15 @@ class ReviewedFinding(BaseModel):
     summary: str = Field(min_length=1, max_length=1000)
     affectedVersions: str = Field(min_length=1, max_length=200)
     suggestion: str = Field(min_length=1, max_length=2000)
+    followAlong: str | None = None
+    evidenceQuote: str | None = None
+
+    @field_validator("followAlong", "evidenceQuote", mode="before")
+    @classmethod
+    def usable_card_text(cls, value, info):
+        limit = 160 if info.field_name == "followAlong" else 400
+        text = value.strip() if isinstance(value, str) else ""
+        return text if 0 < len(text) <= limit else None
 
 
 class Review(BaseModel):
@@ -75,9 +84,10 @@ articleOpening 提供文章背景，previousContext 和 followingContext 提供�
 优先采用项目维护者发布的文档、更新日志和仓库资料，其余资料根据内容、出处和具体程度判断。区分下载正文、搜索摘要和用户提供材料，不能把摘要说成已读取的全文。
 确认问题时引用实际存在于这个候选的 sources 中、最能支持结论的 sourceId。说明具体版本和条件，区分弃用仍可用与已移除。
 给出有根据的简明改法，保留原有示例的行为，不能确定改法时提示查看来源中的迁移说明。不要声称运行过代码。
+可选 followAlong 用一句话告诉读者在哪个环境能继续或何时要改，例：「使用 pandas 2.0 及以上时，先替换这一行。」不要假定读者已安装什么，也不要推断整篇教程可用。能从所选来源直接摘出支持版本或改法的原句时，填入 evidenceQuote，逐字摘录，不翻译。
 needsUpdate 必须为布尔值。原用法有效的疑点可直接跳过，或只返回 candidate 和 needsUpdate: false，不附修改建议。
 对仍缺少足够资料的疑点跳过并令 insufficientEvidence 为 true。
-只返回 JSON {"findings":[{"candidate":0,"needsUpdate":true,"sourceId":"...","summary":"...","affectedVersions":"...","suggestion":"..."},{"candidate":1,"needsUpdate":false}],"insufficientEvidence":false}。"""
+只返回 JSON {"findings":[{"candidate":0,"needsUpdate":true,"sourceId":"...","summary":"...","affectedVersions":"...","suggestion":"...","followAlong":null,"evidenceQuote":null},{"candidate":1,"needsUpdate":false}],"insufficientEvidence":false}。"""
 
 
 def article_windows(text: str):
@@ -201,7 +211,11 @@ def materialize_review(review: Review, candidates, sources, locate) -> list[Find
         if location is None:
             continue
         segment_id, offset = location
+        evidence_quote = item.evidenceQuote
+        if evidence_quote and evidence_quote not in source.excerpt[:1800]:
+            evidence_quote = None
         finding = Finding(segmentId=segment_id, offset=offset, quote=suspect.quote, summary=item.summary,
-                          affectedVersions=item.affectedVersions, suggestion=item.suggestion, evidenceUrl=source.url)
+                          affectedVersions=item.affectedVersions, suggestion=item.suggestion, evidenceUrl=source.url,
+                          followAlong=item.followAlong, evidenceQuote=evidence_quote)
         findings[finding.id] = finding
     return list(findings.values())

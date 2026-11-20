@@ -31,6 +31,8 @@ export interface Finding {
   affectedVersions: string;
   suggestion: string;
   evidenceUrl: string;
+  followAlong?: string | null;
+  evidenceQuote?: string | null;
 }
 
 export type FactOccurrence = Pick<Finding, 'segmentId' | 'quote'>;
