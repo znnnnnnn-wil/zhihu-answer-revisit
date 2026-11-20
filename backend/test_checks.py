@@ -264,9 +264,117 @@ class CheckTests(unittest.TestCase):
         state = self.start({**payload(0), "text": article, "automatic": False})
         self.assertEqual((state["phase"], state["checked"], state["total"]), ("completed", 2, 3))
         self.assertTrue(state["incomplete"])
+        self.assertEqual(state["retryableWindows"], 0)
         self.assertIn("部分正文", state["message"])
         self.assertEqual("".join(call.args[4]["text"] for call in self.classify.call_args_list), article)
         self.assertTrue(all(len(call.args[4]["text"]) <= 32000 for call in self.classify.call_args_list))
+
+    def test_automatic_retry_resumes_only_failed_window_and_reuses_latest_result(self):
+        quote = "start = time.clock()"
+        windows = (f"{'a' * 18000}\n{quote}\n\n", f"{'b' * 18000}\n{quote}\n\n", "c" * 16000)
+        scanned = []
+        retry_entered, release_retry = Event(), Event()
+
+        def model(_base, _key, _name, _prompt, data, **kwargs):
+            text = data["text"]
+            if "candidates" not in data:
+                scanned.append(text)
+                if text == windows[1]:
+                    if scanned.count(text) == 1:
+                        raise TimeoutError("fixture timeout")
+                    retry_entered.set()
+                    release_retry.wait(2)
+                suspects = [{"quote": quote, "question": "Python time.clock removal"}] if quote in text else []
+                return {"isTutorial": True, "suspects": suspects}
+            candidate, = data["candidates"]
+            return {"findings": [
+                {"candidate": candidate["candidate"], "needsUpdate": True, "sourceId": candidate["sources"][0]["id"],
+                 "summary": "time.clock() 已移除", "affectedVersions": "Python 3.8+",
+                 "suggestion": "改用 time.perf_counter()"}], "insufficientEvidence": False}
+
+        self.classify.side_effect = model
+        data = {**payload(0), "text": "".join(windows)}
+        owner = "a" * 32
+        first = self.start(data, owner)
+        self.assertEqual((first["phase"], first["checked"], first["total"]), ("completed", 2, 3))
+        self.assertTrue(first["incomplete"])
+        self.assertEqual(first["retryableWindows"], 1)
+        self.assertEqual(len(first["findings"]), 1)
+        self.assertEqual(scanned, list(windows))
+        retry = self.start(data, owner, wait=False)
+        try:
+            self.assertTrue(retry_entered.wait(2))
+            self.assertNotEqual(retry["id"], first["id"])
+            self.assertEqual(retry["checked"], 2)
+            self.assertEqual(self.start(data, owner, wait=False)["id"], retry["id"])
+        finally:
+            release_retry.set()
+        deadline = monotonic() + 3
+        while retry["phase"] not in checks.FINISHED and monotonic() < deadline:
+            sleep(0.005)
+            retry = self.client.get("/api/checks/" + retry["id"]).json()
+        self.assertEqual((retry["phase"], retry["checked"], retry["total"]), ("completed", 3, 3))
+        self.assertFalse(retry["incomplete"])
+        self.assertEqual(retry["retryableWindows"], 0)
+        self.assertEqual(retry["findings"][0], first["findings"][0])
+        self.assertEqual([item["offset"] for item in retry["findings"]],
+                         [windows[0].index(quote), len(windows[0]) + windows[1].index(quote)])
+        self.assertEqual(self.client.get("/api/checks/" + first["id"]).json(), first)
+        self.assertEqual(self.start(data, owner)["id"], retry["id"])
+        self.assertEqual(scanned, [*windows, windows[1]])
+
+    def test_automatic_retry_replaces_partial_window_only_after_review_recovers(self):
+        quote = "start = time.clock()"
+        first_window = "a" * 18000 + "\n\n"
+        second_window = (quote + "\n") * (article_check.REVIEW_BATCH_SIZE + 1) + "b" * 16000
+        failed_batch_count = 0
+
+        def model(_base, _key, _name, _prompt, data, **kwargs):
+            nonlocal failed_batch_count
+            if "candidates" not in data:
+                suspects = [{"quote": quote, "question": "Python time.clock removal"}] if quote in data["text"] else []
+                return {"isTutorial": True, "suspects": suspects}
+            candidates = data["candidates"]
+            if len(candidates) == 1 and not failed_batch_count:
+                failed_batch_count += 1
+                raise TimeoutError("fixture review timeout")
+            return {"findings": [
+                {"candidate": row["candidate"], "needsUpdate": True, "sourceId": row["sources"][0]["id"],
+                 "summary": "time.clock() 已移除", "affectedVersions": "Python 3.8+",
+                 "suggestion": "改用 time.perf_counter()"}
+                for row in candidates
+            ], "insufficientEvidence": False}
+
+        self.classify.side_effect = model
+        data = {**payload(0), "text": first_window + second_window}
+        partial = self.start(data)
+        self.assertEqual(partial["checked"], 1)
+        self.assertEqual(partial["retryableWindows"], 1)
+        self.assertEqual(len(partial["findings"]), article_check.REVIEW_BATCH_SIZE)
+        final = self.start(data)
+        self.assertEqual(final["checked"], 2)
+        self.assertEqual(final["retryableWindows"], 0)
+        self.assertFalse(final["incomplete"])
+        offsets = [finding["offset"] for finding in final["findings"]]
+        self.assertEqual(offsets, [len(first_window) + i * (len(quote) + 1)
+                                   for i in range(article_check.REVIEW_BATCH_SIZE + 1)])
+        self.assertEqual([call.args[4]["text"] for call in self.classify.call_args_list
+                          if "candidates" not in call.args[4]], [first_window, second_window, second_window])
+
+    def test_coverage_limit_does_not_retry_a_successful_automatic_check(self):
+        for data in (payload(omittedCharacters=200), payload(text="distinct step")):
+            with self.subTest(data=data):
+                if not data.get("omittedCharacters"):
+                    self.classify.return_value = {"isTutorial": True, "suspects": [
+                        {"quote": "distinct step", "question": "version change"}] * article_check.SCAN_LIMIT}
+                    self.classify.side_effect = [self.classify.return_value,
+                                                 {"findings": [], "insufficientEvidence": False}]
+                first = self.start(data)
+                self.assertTrue(first["incomplete"])
+                self.assertEqual(first["retryableWindows"], 0)
+                calls = self.classify.call_count
+                self.assertEqual(self.start(data)["id"], first["id"])
+                self.assertEqual(self.classify.call_count, calls)
 
     def test_owner_scopes_automatic_reuse_and_validates_header(self):
         first = self.start(payload(), "a" * 32)

@@ -1,7 +1,7 @@
 """整篇检查 API 与应用实例内的后台任务管理。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import logging
@@ -70,8 +70,20 @@ class CheckState(BaseModel):
     insufficientEvidence: bool = False
     unlocatedCandidates: int = 0
     incomplete: bool = False
+    retryableWindows: int = 0
     checked: int = 0
     total: int
+
+
+@dataclass
+class WindowResult:
+    findings: list[Finding] = field(default_factory=list)
+    unlocated: int = 0
+    tutorial: bool = False
+    insufficient: bool = False
+    limited: bool = False
+    reviewed: bool = False
+    completed: bool = False
 
 
 @dataclass
@@ -80,6 +92,7 @@ class Job:
     request: CheckRequest
     key: str
     created: float
+    windows: dict[int, WindowResult] = field(default_factory=dict)
 
 
 FINISHED = {"completed", "skipped", "failed", "stopped"}
@@ -137,11 +150,13 @@ class CheckManager:
             if now - job.created >= self._ttl:
                 del self._jobs[identity]
 
-    def _update(self, identity: str, **changes) -> bool:
+    def _update(self, identity: str, *, windows: dict[int, WindowResult] | None = None, **changes) -> bool:
         with self._lock:
             job = self._jobs.get(identity)
             if job is None or job.state.phase in FINISHED:
                 return False
+            if windows is not None:
+                job.windows = windows
             for name, value in changes.items():
                 setattr(job.state, name, value)
             return True
@@ -159,10 +174,12 @@ class CheckManager:
             if self._closed:
                 raise HTTPException(503, "检查服务正在关闭，请稍后重试。")
             self._prune()
+            previous = None
             if request.automatic:
-                for job in self._jobs.values():
-                    if job.key == key and job.state.phase not in {"failed", "stopped"}:
-                        return job.state.model_copy(deep=True)
+                previous = next((job for job in reversed(self._jobs.values())
+                                 if job.key == key and job.state.phase not in {"failed", "stopped"}), None)
+                if previous is not None and not previous.state.retryableWindows:
+                    return previous.state.model_copy(deep=True)
             if len(self._jobs) >= self._capacity:
                 for identity, job in list(self._jobs.items()):
                     if job.state.phase in FINISHED:
@@ -171,14 +188,22 @@ class CheckManager:
                             break
             if len(self._jobs) >= self._capacity or len(self._pending) >= self._capacity:
                 raise HTTPException(429, "当前检查任务较多，请稍后重试。")
-            classify = request.automatic
-            state = CheckState(id=uuid4().hex, phase="classifying" if classify else "checking",
-                               message="正在判断文章是否为教程…" if classify else "正在准备核查…",
-                               total=sum(1 for _ in article_windows(request.article)))
-            self._jobs[state.id] = Job(state, request, key, monotonic())
+            identity = uuid4().hex
+            if previous is not None:
+                state = previous.state.model_copy(deep=True, update={
+                    "id": identity, "phase": "checking", "message": "正在补查未完成的正文…", "retryableWindows": 0,
+                })
+                job = Job(state, request, key, monotonic(), previous.windows.copy())
+            else:
+                classify = request.automatic
+                state = CheckState(id=identity, phase="classifying" if classify else "checking",
+                                   message="正在判断文章是否为教程…" if classify else "正在准备核查…",
+                                   total=sum(1 for _ in article_windows(request.article)))
+                job = Job(state, request, key, monotonic())
+            self._jobs[state.id] = job
             self._pending.add(state.id)
             try:
-                self._executor.submit(self._run, state.id, request)
+                self._executor.submit(self._run, job)
             except RuntimeError:
                 self._pending.discard(state.id)
                 del self._jobs[state.id]
@@ -202,11 +227,12 @@ class CheckManager:
                 job.state.message = "已停止检查。"
             return job.state.model_copy(deep=True)
 
-    def _run(self, identity: str, request: CheckRequest):
+    def _run(self, job: Job):
+        identity = job.state.id
         try:
             if not self._update(identity):
                 return
-            self._check_article(identity, request)
+            self._check_article(job)
         except HTTPException as error:
             self._update(identity, phase="failed", message=str(error.detail))
         except Exception:
@@ -215,17 +241,16 @@ class CheckManager:
             with self._lock:
                 self._pending.discard(identity)
 
-    def _check_article(self, identity: str, request: CheckRequest):
+    def _check_article(self, job: Job):
+        identity, request = job.state.id, job.request
         settings = llm.model_settings()
         reviewer = llm.review_settings(settings)
         secret = os.environ.get("ZHIHU_ACCESS_SECRET", "").strip()
         body = request.article
         context = request.model_dump(include={"title", "errorReport", "targetEnvironment"}, exclude_none=True)
-        findings, failures = [], []
-        checked = 0
-        unlocated = 0
-        tutorial = insufficient = False
-        limited = reviewed_any = False
+        windows = job.windows.copy()
+        checked = sum(window.completed for window in windows.values())
+        failures = []
         sources_by_question = {}
 
         def get_sources(suspect):
@@ -235,20 +260,24 @@ class CheckManager:
 
         with ThreadPoolExecutor(max_workers=4) as executor:
             for start, text in article_windows(body):
+                previous = windows.get(start)
+                if previous is not None and previous.completed:
+                    continue
                 if not self._update(identity):
                     return
                 current_context = {**context, **window_context(body, start, text)}
+                result = WindowResult()
                 try:
                     scan = llm.model_response(Scan, settings, SCAN_PROMPT, {**current_context, "text": text}, timeout=45)
-                    tutorial |= scan.isTutorial
+                    result.tutorial = scan.isTutorial
                     if not request.automatic or scan.isTutorial:
                         matches, missing, truncated = review_candidates(text, scan.suspects)
-                        limited |= truncated or len(scan.suspects) == SCAN_LIMIT
+                        result.limited = truncated or len(scan.suspects) == SCAN_LIMIT
                         locations = {(position, suspect.quote): _locate(request, body, start + position, suspect.quote)
                                      for suspect, position in matches}
                         candidates = [(suspect, position) for suspect, position in matches
                                       if locations[position, suspect.quote] is not None]
-                        unlocated += missing + len(matches) - len(candidates)
+                        result.unlocated = missing + len(matches) - len(candidates)
                         for begin in range(0, len(candidates), REVIEW_BATCH_SIZE):
                             if not self._update(identity, phase="checking", message="正在查找资料并复核版本问题…"):
                                 return
@@ -264,26 +293,35 @@ class CheckManager:
                                 return
                             decision = review_window(text, current_context, batch, sources, reviewer)
                             reviewed = materialize_review(decision, batch, sources, lambda position, quote: locations[position, quote])
-                            findings.extend(reviewed)
-                            reviewed_any = True
-                            insufficient |= (decision.insufficientEvidence or any(not items for items in sources)
-                                             or len(reviewed) < len(decision.findings))
+                            result.findings.extend(reviewed)
+                            result.reviewed = True
+                            result.insufficient |= (decision.insufficientEvidence or any(not items for items in sources)
+                                                    or len(reviewed) < len(decision.findings))
                 except HTTPException as error:
                     logger.warning("Article check window %s failed (%s)", start, type(error).__name__)
                     failures.append(error)
+                    if previous is None or not previous.reviewed or result.reviewed:
+                        windows[start] = result
                     continue
+                result.completed = True
+                windows[start] = result
                 checked += 1
                 if not self._update(identity, checked=checked):
                     return
-        if failures and checked == 0 and not reviewed_any:
+        results = [windows[start] for start in sorted(windows)]
+        if failures and checked == 0 and not any(result.reviewed for result in results):
             raise failures[0]
-        if request.automatic and not tutorial and not failures and not request.omittedCharacters:
+        tutorial_found = any(result.tutorial for result in results)
+        if request.automatic and not tutorial_found and not failures and not request.omittedCharacters:
             self._update(identity, phase="skipped", message="未识别为软件技术教程，已跳过自动检查。")
             return
-        incomplete = bool(failures or request.omittedCharacters or limited)
+        incomplete = bool(failures or request.omittedCharacters or any(result.limited for result in results))
         message = "部分正文未完成检查。" if incomplete else "版本检查已完成。"
-        self._update(identity, phase="completed", message=message, findings=findings,
-                     insufficientEvidence=insufficient, unlocatedCandidates=unlocated, incomplete=incomplete)
+        self._update(identity, windows=windows, phase="completed", message=message,
+                     findings=[finding for result in results for finding in result.findings],
+                     insufficientEvidence=any(result.insufficient for result in results),
+                     unlocatedCandidates=sum(result.unlocated for result in results), incomplete=incomplete,
+                     retryableWindows=len(failures) if request.automatic else 0)
 
 
 router = APIRouter(prefix="/api/checks")

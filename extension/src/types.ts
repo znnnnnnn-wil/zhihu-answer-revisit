@@ -118,6 +118,7 @@ export interface CheckState extends AnalysisResult {
   insufficientEvidence?: boolean;
   unlocatedCandidates?: number;
   incomplete?: boolean;
+  retryableWindows?: number;
   factChecks?: FactCheck[] | null;
   factCoverageLimited?: boolean;
   phase: 'classifying' | 'checking' | 'completed' | 'skipped' | 'failed' | 'stopped';

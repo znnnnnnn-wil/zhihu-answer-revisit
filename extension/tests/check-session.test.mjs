@@ -224,6 +224,96 @@ for (const phase of ['completed', 'skipped', 'checking']) {
   });
 }
 
+test('自动检查对可重试的失败分段只补查一次', async () => {
+  const h = harness();
+  const creates = () => h.calls.filter(call => call.type === 'check-create');
+  const partial = { id: 'partial', phase: 'completed', findings: [finding], incomplete: true, retryableWindows: 1 };
+  h.browser.runtime.sendMessage = async message => {
+    h.calls.push(message);
+    if (message.type === 'check-read') return partial;
+    if (message.type === 'check-create') return creates().length === 1
+      ? { id: 'partial', phase: 'checking', findings: [] } : { ...partial, id: 'retried' };
+  };
+  const page = contentHarness(h);
+  await flush();
+  await page.tick();
+  await page.tick();
+  assert.equal(creates().length, 1);
+  assert.equal(page.send({ type: 'check-state' }).state.id, 'partial');
+  await page.tick();
+  assert.equal(creates().length, 2);
+  assert.deepEqual(creates()[1].input, creates()[0].input);
+  page.mutateBody();
+  await page.tick();
+  await page.tick();
+  assert.equal(creates().length, 2);
+  assert.equal(page.send({ type: 'check-state' }).state.id, 'retried');
+  assert.equal(page.send({ type: 'check-state' }).state.incomplete, true);
+});
+
+test('无可重试分段或补查连接失败时保留不完整的结果', async () => {
+  for (const transport of ['never', 'create', 'poll']) {
+    const h = harness();
+    const creates = () => h.calls.filter(call => call.type === 'check-create');
+    const partial = { id: 'partial', phase: 'completed', findings: [finding], incomplete: true,
+      retryableWindows: Number(transport !== 'never') };
+    h.browser.runtime.sendMessage = async message => {
+      h.calls.push(message);
+      if (message.type === 'check-read') return { error: '服务连接中断' };
+      if (message.type === 'check-create') {
+        if (creates().length === 1) return partial;
+        if (transport === 'create') return { error: '服务连接中断' };
+        return { id: 'retry', phase: 'checking', findings: [] };
+      }
+    };
+    const page = contentHarness(h);
+    await flush();
+    await page.tick();
+    await page.tick();
+    await page.tick();
+    await page.tick();
+    assert.equal(creates().length, transport === 'never' ? 1 : 2);
+    const state = page.send({ type: 'check-state' }).state;
+    assert.deepEqual([state.id, state.incomplete, state.findings.length], ['partial', true, 1]);
+  }
+});
+
+test('手动操作、关闭自动检查或切页取消同一正文的待补查', async () => {
+  for (const action of ['stop', 'manual', 'disable', 'navigate', 'changed']) {
+    const h = harness();
+    const blocks = ['intro'];
+    const nextUrl = url.replace('123', '456');
+    const creates = () => h.calls.filter(call => call.type === 'check-create');
+    h.browser.runtime.sendMessage = async message => {
+      h.calls.push(message);
+      if (message.type === 'check-create') return { id: String(creates().length), phase: 'completed',
+        findings: [], incomplete: creates().length === 1, retryableWindows: creates().length === 1 ? 1 : 0 };
+    };
+    const page = contentHarness(h, blocks);
+    await flush();
+    await page.tick();
+    if (action === 'stop') {
+      const { run } = page.send({ type: 'check-state' });
+      page.send({ type: 'stop-check', url, serviceUrl: A, run });
+    } else if (action === 'manual') {
+      page.send({ type: 'start-check', url, serviceUrl: A, context: {} });
+    } else if (action === 'disable') {
+      h.events.storage.emit({ [config.AUTO_CHECK_KEY]: { newValue: false } }, 'local');
+    } else if (action === 'navigate') {
+      page.navigate(nextUrl);
+    } else {
+      blocks.push('new paragraph');
+      page.mutateBody();
+    }
+    await page.tick();
+    await page.tick();
+    assert.equal(creates().length, ['manual', 'navigate', 'changed'].includes(action) ? 2 : 1);
+    if (action === 'manual') assert.equal(creates()[1].input.automatic, false);
+    if (action === 'navigate') assert.equal(creates()[1].input.sourceUrl, nextUrl);
+    if (action === 'changed') assert.equal(creates()[1].input.text, 'intro\n\nnew paragraph');
+  }
+});
+
 test('手动停止检查或关闭自动检查后，正文变化不会重新启动任务', async () => {
   for (const stop of ['manual', 'setting']) {
     const h = harness();

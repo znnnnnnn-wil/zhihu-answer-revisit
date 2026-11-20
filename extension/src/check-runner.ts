@@ -35,20 +35,20 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
     clearTimeout(timer);
     publish({ ...state, phase: 'stopped', message: '已停止检查。' });
   }
-  async function poll(id: string, run: number) {
+  async function poll(id: string, run: number, fallback?: CheckState) {
     if (run !== generation) return;
     try {
       const result = await sendApiMessage({ type: 'check-read', serviceUrl: service, id }, client);
       if (run !== generation) return;
       if (result.error !== undefined) throw new Error(result.error);
-      publish({ ...result, omittedCharacters: current?.omittedCharacters });
-      if (isActiveCheck(current)) timer = setTimeout(() => { void poll(id, run); }, 1500);
+      publish(result.phase === 'failed' && fallback ? fallback : { ...result, omittedCharacters: current?.omittedCharacters });
+      if (isActiveCheck(current)) timer = setTimeout(() => { void poll(id, run, fallback); }, 1500);
     } catch (error) {
-      if (run === generation && current) publish({ ...current, phase: 'failed',
+      if (run === generation && current) publish(fallback ?? { ...current, phase: 'failed',
         message: error instanceof Error ? error.message : '检查连接中断，可手动重新检查。' });
     }
   }
-  async function start(input: CheckInput, serviceUrl: string) {
+  async function start(input: CheckInput, serviceUrl: string, fallback?: CheckState) {
     stop();
     const run = ++generation;
     service = serviceUrl;
@@ -66,10 +66,10 @@ export function createCheckRunner(onChange: (state: CheckState | undefined) => v
         return;
       }
       if (result.error !== undefined) throw new Error(result.error);
-      publish({ ...result, omittedCharacters: input.omittedCharacters });
-      if (isActiveCheck(current)) timer = setTimeout(() => { void poll(result.id, run); }, 1500);
+      publish(result.phase === 'failed' && fallback ? fallback : { ...result, omittedCharacters: input.omittedCharacters });
+      if (isActiveCheck(current)) timer = setTimeout(() => { void poll(result.id, run, fallback); }, 1500);
     } catch (error) {
-      if (run === generation && current) publish({ ...current, phase: 'failed',
+      if (run === generation && current) publish(fallback ?? { ...current, phase: 'failed',
         message: error instanceof Error ? error.message : '检查未开始，可手动重试。' });
     } finally {
       cancelledStarts.delete(run);
