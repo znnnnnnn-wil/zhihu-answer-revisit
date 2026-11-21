@@ -50,7 +50,7 @@ async function save() {
 
 <template>
   <main>
-    <span class="brand">回</span>
+    <img class="brand" src="/icons/128.png" alt="">
     <h1>服务设置</h1>
     <form @submit.prevent="save">
       <label for="address">勘误服务地址</label>
@@ -72,7 +72,7 @@ async function save() {
 * { box-sizing: border-box; }
 body { margin: 0; }
 main { max-width: 620px; margin: 8vh auto; padding: 32px; background: white; border: 1px solid #e0e7f1; border-radius: 16px; }
-.brand { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 11px; background: #2464e9; color: white; font-size: 24px; font-weight: bold; }
+.brand { width: 40px; height: 40px; }
 h1 { margin: 18px 0 8px; font-size: 24px; }
 p { color: #53627a; }
 form { margin-top: 28px; }

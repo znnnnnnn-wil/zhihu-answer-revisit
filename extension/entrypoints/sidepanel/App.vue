@@ -35,7 +35,7 @@ function onFindingCardClick(finding: Finding) {
 
 <template>
   <header>
-    <span class="brand" aria-hidden="true">回</span>
+    <img class="brand" src="/icons/128.png" alt="">
     <h1>旧答案回访</h1>
     <button class="link settings" type="button" @click="browser.runtime.openOptionsPage()">服务设置</button>
   </header>
@@ -148,7 +148,7 @@ function onFindingCardClick(finding: Finding) {
 * { box-sizing: border-box; }
 body { margin: 0; }
 header { display: flex; align-items: center; gap: 12px; background: #fff; padding: 19px 20px; border-bottom: 1px solid #e0e7f1; }
-.brand { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: #2464e9; color: white; font-size: 21px; font-weight: 700; }
+.brand { width: 34px; height: 34px; flex-shrink: 0; }
 h1, h2, p { margin: 0; }
 h1 { font-size: 18px; }
 h2 { font-size: 14px; margin: 19px 0 9px; }
