@@ -17,6 +17,7 @@ from .reference_fetch import fetch_reference
 
 
 ARTICLE_WINDOW = 32_000
+MIN_SCAN_SPLIT = 24_000
 ARTICLE_CONTEXT = 2_000
 SCAN_LIMIT = 12
 REVIEW_BATCH_SIZE = 12
@@ -175,6 +176,23 @@ def article_windows(text: str):
         start = end
 
 
+def scan_split(text: str) -> int | None:
+    if len(text) < MIN_SCAN_SPLIT:
+        return None
+    middle = len(text) // 2
+    lower, upper = middle - len(text) // 6, middle + len(text) // 6
+    headings = [match.start() for match in re.finditer(r"(?m)^(?:#{1,6} +)?\d{1,3}[.、)] ", text)
+                if lower <= match.start() <= upper]
+    if headings:
+        return min(headings, key=lambda point: abs(point - middle))
+    for separator in ("\n\n", "\n"):
+        boundaries = (text.rfind(separator, lower, middle), text.find(separator, middle, upper))
+        points = [position + len(separator) for position in boundaries if position >= 0]
+        if points:
+            return min(points, key=lambda point: abs(point - middle))
+    return None
+
+
 def window_context(body: str, start: int, text: str) -> dict[str, str]:
     context = {}
     end = start + len(text)
@@ -275,7 +293,8 @@ def collect_sources(suspect: Suspect, article: str, provided: list[Evidence], se
     return sorted(public_records, key=lambda item: priorities[item.origin])[:4]
 
 
-def review_window(text: str, context: dict, candidates: list[ReviewCandidate], sources, settings) -> Review:
+def review_window(text: str, context: dict, candidates: list[ReviewCandidate], sources, settings,
+                  *, compact: bool = False) -> Review:
     previous = context.get("previousContext", "")
     following = context.get("followingContext", "")
     inputs = []
@@ -290,7 +309,12 @@ def review_window(text: str, context: dict, candidates: list[ReviewCandidate], s
         if prior := candidate.previous:
             entry["previousIssue"] = {"issueCode": prior.issueCode, "affectedVersions": prior.affectedVersions}
         inputs.append(entry)
-    return llm.model_response(Review, settings, REVIEW_PROMPT, {**context, "text": text, "candidates": inputs}, timeout=40)
+    payload = {**context, "candidates": inputs}
+    if compact:
+        payload.setdefault("articleOpening", text[:ARTICLE_CONTEXT])
+    else:
+        payload["text"] = text
+    return llm.model_response(Review, settings, REVIEW_PROMPT, payload, timeout=40)
 
 
 def materialize_review(review: Review, candidates: list[ReviewCandidate], sources, locate,

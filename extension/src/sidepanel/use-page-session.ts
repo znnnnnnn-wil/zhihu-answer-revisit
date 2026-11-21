@@ -20,14 +20,16 @@ function describeCheck(state?: CheckState): string {
   if (!state) return '';
   switch (state.phase) {
     case 'classifying': return '正在判断这篇内容是否为教程…';
-    case 'checking': return '正在查找资料并核对内容…';
+    case 'checking': return ['初筛超时，正在分段补查…', '正文较长，正在分段核对…'].includes(state.message || '')
+      ? state.message || '' : '正在查找资料并核对内容…';
     case 'skipped': return '已跳过自动版本检查，你可以手动检查教程版本。';
     case 'stopped': return state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。';
     case 'failed': return state.message || '检查未完成，请重试。';
     case 'completed': {
       const insufficient = Boolean(state.unverifiedVersionFindings?.length) || (state.insufficientEvidence
         ?? state.message?.includes('当前片段缺少可核查的版本依据'));
-      const coverage = state.incomplete || state.omittedCharacters ? '本次只检查了部分正文。' : '';
+      const timeout = ['部分正文初筛超时。', '部分正文复核超时。'].find(message => message === state.message);
+      const coverage = timeout || (state.incomplete || state.omittedCharacters ? '本次只检查了部分正文。' : '');
       const unlocated = state.unlocatedCandidates ? `有 ${state.unlocatedCandidates} 条疑点暂时无法定位原文。` : '';
       if (state.findings.length) return `有 ${state.findings.length} 处内容可能需要更新。`
         + (insufficient ? '部分内容缺少参考资料，暂时无法判断。' : '') + unlocated + coverage;
