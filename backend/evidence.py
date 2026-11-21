@@ -42,6 +42,7 @@ def trusted_hosts() -> set[str]:
     }
 
 PANDAS_APPEND_URL = "https://pandas.pydata.org/docs/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
+NUMPY_INT_URL = "https://numpy.org/doc/1.24/release/1.24.0-notes.html#expired-deprecations"
 LEGACY_PANDAS_APPEND_URL = "https://pandas.pydata.org/pandas-docs/version/2.0.0/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
 
 
@@ -77,6 +78,11 @@ TIME_CLOCK_URL = "https://docs.python.org/3/whatsnew/3.8.html#api-and-feature-re
 def known_evidence(text: str, *, library_context: str = "") -> list[Evidence]:
     library_text = text + "\n" + library_context
     evidence = []
+    if "numpy" in library_text.casefold() and re.search(r"\b(?:np|numpy)\.int\b", text):
+        evidence.append(Evidence(url=NUMPY_INT_URL, excerpt=(
+            "NumPy 1.24 expired the deprecation of np.int, an alias for the Python built-in int. "
+            "Use int for the same alias behavior, or specify a dtype when a particular bit width is required."
+        )))
     if re.search(r"\btime\.clock\s*\(", text):
         evidence.append(Evidence(
             url=TIME_CLOCK_URL,

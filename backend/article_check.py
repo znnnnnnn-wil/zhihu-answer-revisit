@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError, field_valida
 from . import llm
 from .analysis import Finding
 from .confirmations import ProblemSnapshot, normalized
-from .evidence import TIME_CLOCK_URL, Evidence, SearchQuery, known_evidence, search_one
+from .evidence import NUMPY_INT_URL, TIME_CLOCK_URL, Evidence, SearchQuery, known_evidence, search_one
 from .grounding import EvidenceCitation, EvidenceRecord, IssueGroup, identity, make_record
 from .reference_fetch import fetch_reference
 
@@ -227,6 +227,17 @@ def anchored_position(article: str, problem: ProblemSnapshot, positions: list[in
             matches.append(position)
     choices = exact or matches
     return choices[0] if len(choices) == 1 else None
+
+
+def numpy_dtype_suspects(text: str, article: str) -> list[Suspect]:
+    imports = re.findall(r"(?m)^[ \t]*import numpy(?:[ \t]+as[ \t]+(np))?[ \t]*(?:#.*)?$", article)
+    aliases = "|".join(sorted({alias or "numpy" for alias in imports}))
+    if not aliases:
+        return []
+    pattern = rf"(?m)^[ \t]*(?!#)(?=\S)[^\n#]*\bdtype[ \t]*=[ \t]*(?:{aliases})\.int\b[^\n#]*"
+    quotes = dict.fromkeys(match[0].strip() for match in re.finditer(pattern, text) if len(match[0].strip()) <= 2000)
+    return [Suspect(quote=quote, question="NumPy 1.24 np.int dtype alias removal", referenceUrl=NUMPY_INT_URL)
+            for quote in list(quotes)[:MAX_REVIEW_CANDIDATES + 1]]
 
 
 def review_candidates(text: str, suspects: list[Suspect]) -> tuple[list[tuple[Suspect, int]], int, bool]:
