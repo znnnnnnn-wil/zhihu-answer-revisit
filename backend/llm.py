@@ -19,6 +19,8 @@ def complete_json(base_url: str, api_key: str, model: str, prompt: str, payload:
         ],
         "stream": False,
     }
+    if model in {"deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"}:
+        completion_body["enable_thinking"] = False
     completion = Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(completion_body, ensure_ascii=False).encode("utf-8"),
