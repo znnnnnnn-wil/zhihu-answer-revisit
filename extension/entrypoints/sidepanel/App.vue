@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { browser } from 'wxt/browser';
+import { findingCards as buildFindingCards } from '../../src/sidepanel/finding-groups';
 import { safeLink } from '../../src/sidepanel/safe-link';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
 import { useDiagnosis } from '../../src/sidepanel/use-diagnosis';
@@ -10,7 +11,7 @@ import type { Finding } from '../../src/types';
 
 const session = usePageSession();
 const {
-  page, findings, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
+  page, findings, groups, status, checkStatus, pageNeedsReload, reloadingPage, busy, pageLabel,
   refresh, readCheck, analyze, stopAnalysis, reloadPage,
 } = session;
 const {
@@ -23,7 +24,9 @@ const {
 const {
   confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation,
 } = useConfirmations(session);
-const findingCards = computed(() => findings.value.map((item, index) => ({ item, targetId: 'finding:' + index })));
+const findingCards = computed(() => buildFindingCards(findings.value, groups.value).map(card => ({
+  ...card, item: card.members[0]!.item, targetId: card.id,
+})));
 
 function onFindingCardClick(finding: Finding) {
   if (window.getSelection()?.isCollapsed !== false) void locateFinding(finding);
@@ -100,15 +103,26 @@ function onFindingCardClick(finding: Finding) {
           <p>{{ confirmationStatus }}</p>
           <button class="reload" type="button" @click="refreshConfirmations">重试读取确认</button>
         </div>
-        <article v-for="{ item, targetId } in findingCards" :key="item.id ?? targetId"
+        <article v-for="{ item, targetId, grouped, members, suggestion, summary, affectedVersions } in findingCards"
+          :key="grouped ? targetId : item.id ?? targetId"
           class="card finding-card" @click="onFindingCardClick(item)">
-          <button class="item link finding-title" type="button" :aria-label="'定位原文：' + item.summary"
-            title="定位原文" @click.stop="locateFinding(item)"><strong>{{ item.summary }}</strong></button>
-          <p class="versions">受影响版本 · {{ item.affectedVersions }}</p>
-          <blockquote>{{ item.quote }}</blockquote>
+          <button class="item link finding-title" type="button" :aria-label="'定位原文：' + summary"
+            title="定位原文" @click.stop="locateFinding(item)"><strong>{{ summary }}</strong></button>
+          <p class="versions">受影响版本 · {{ affectedVersions }}</p>
+          <div v-if="grouped" class="finding-locations">
+            <button v-for="(member, index) in members" :key="member.index" type="button"
+              @click.stop="locateFinding(member.item)">定位第 {{ index + 1 }} 处</button>
+          </div>
+          <blockquote v-else>{{ item.quote }}</blockquote>
           <p class="field-label">修改建议</p>
-          <pre>{{ item.suggestion }}</pre>
-          <p v-if="unlocatedFinding === item" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
+          <pre v-if="suggestion || !grouped">{{ suggestion || item.suggestion }}</pre>
+          <template v-else>
+            <div v-for="(member, index) in members" :key="member.index">
+              <p class="field-label">第 {{ index + 1 }} 处</p>
+              <pre>{{ member.item.suggestion }}</pre>
+            </div>
+          </template>
+          <p v-if="members.some(member => unlocatedFinding === member.item)" class="notice finding-location-error" role="status">暂时无法定位原文。请展开正文或刷新后重试。</p>
           <template v-if="item.evidenceQuote">
             <p class="field-label">来源摘录</p>
             <blockquote>{{ item.evidenceQuote }}</blockquote>
@@ -178,5 +192,7 @@ a { color: #1c57ca; font-size: 12px; }
 .finding-card:hover, .finding-card:focus-within { border-color: #9fbaf0; }
 .finding-title { color: inherit; background: transparent; }
 .finding-title:hover { color: #1c57ca; background: transparent; }
+.finding-locations { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.finding-locations button { font-size: 12px; }
 .finding-location-error { margin-top: 8px; }
 </style>

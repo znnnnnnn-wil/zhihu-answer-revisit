@@ -5,8 +5,13 @@ import { A, B, finding, url, defer, flush, harness, load, legacyPanel, view } fr
 function fixture() {
   const h = harness();
   const original = h.browser.tabs.sendMessage;
-  const findings = [1, 2].map(index => ({ ...finding, id: `F${index}`, segmentId: `block-${index}` }));
-  const group = { id: 'G1', summary: '同一问题', affectedVersions: '2+', findingIds: ['F1', 'F2'], citations: [] };
+  const findings = [1, 2, 3, 4].map(index => ({
+    ...finding, id: `F${index}`, segmentId: `block-${Math.ceil(index / 2)}`, offset: index * 20,
+  }));
+  const group = {
+    id: 'G1', summary: '同一问题', affectedVersions: '2+', suggestion: '同一条迁移建议',
+    findingIds: findings.map(item => item.id).reverse(), citations: [],
+  };
   let state = { id: 'task', phase: 'completed', findings, groups: [group] };
   h.browser.tabs.sendMessage = async (tab, message) => message.type === 'check-state'
     ? { url, serviceUrl: h.store.backendUrl, state } : original(tab, message);
@@ -57,8 +62,17 @@ test('本轮复核的卡片展示当前改法和历史确认数，读取失败�
   assert.ok(writes.every(message => message.id === 'task' && message.targetId === targetId));
 });
 
-test('问题卡读取确认数，重复点击只保存一次，撤回后计数减少且卡片保留', async () => {
+test('一张问题卡保留四处定位，确认和撤回只操作同一个目标', async () => {
   const { h } = fixture();
+  const locate = h.browser.tabs.sendMessage;
+  const locations = [];
+  h.browser.tabs.sendMessage = async (tab, message) => {
+    if (message.type === 'locate-finding') {
+      locations.push([message.segmentId, message.quote, message.offset]);
+      return { located: true };
+    }
+    return locate(tab, message);
+  };
   const pending = defer();
   const writes = [];
   let target = { id: 'group:G1', count: 2, confirmed: false };
@@ -72,7 +86,16 @@ test('问题卡读取确认数，重复点击只保存一次，撤回后计数�
     }
     return { corrections: [] };
   };
-  const panel = await legacyPanel(h, 'use-confirmations', 'useConfirmations');
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  assert.equal(panel.findingCards.value.length, 1);
+  const [card] = panel.findingCards.value;
+  assert.equal(card.targetId, target.id);
+  assert.equal(card.suggestion, '同一条迁移建议');
+  for (const { item } of card.members) await panel.locateFinding(item);
+  assert.deepEqual(locations, [
+    ['block-1', finding.quote, 20], ['block-1', finding.quote, 40],
+    ['block-2', finding.quote, 60], ['block-2', finding.quote, 80],
+  ]);
   assert.equal(panel.confirmations.value[target.id].count, 2);
   const first = panel.toggleConfirmation(target.id);
   await panel.toggleConfirmation(target.id);
@@ -82,11 +105,12 @@ test('问题卡读取确认数，重复点击只保存一次，撤回后计数�
   await first;
   assert.equal(panel.confirmations.value[target.id].count, 3);
   assert.equal(panel.confirmations.value[target.id].confirmed, true);
-  assert.equal(panel.findings.value.length, 2);
+  assert.equal(panel.findingCards.value.length, 1);
   await panel.toggleConfirmation(target.id);
   assert.equal(panel.confirmations.value[target.id].confirmed, false);
   assert.equal(panel.confirmations.value[target.id].count, 2);
-  assert.equal(writes[1].confirmed, false);
+  assert.deepEqual(writes.map(message => [message.id, message.targetId, message.confirmed]),
+    [['task', 'group:G1', true], ['task', 'group:G1', false]]);
 });
 
 test('换任务时清除写入锁并忽略旧任务晚到结果，写入失败保留原计数', async () => {

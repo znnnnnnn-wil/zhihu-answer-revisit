@@ -45,6 +45,11 @@ class ConfirmationLink:
     key: str
     snapshot: ProblemSnapshot | None = None
     legacy_key: str | None = None
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(key for key in (self.key, self.legacy_key, *self.aliases) if key is not None))
 
 
 def initialize_confirmations(path: Path):
@@ -83,15 +88,14 @@ def targets_for(state, source):
     article = content_key(source)
     members = {member for group in state.groups for member in group.findingIds}
     targets = {}
-    for group in state.groups:
-        if group.confirmationKey:
-            targets["group:" + group.id] = ConfirmationLink(identity("confirmation-", [article, group.confirmationKey]))
     findings = [(index, finding, identity("confirmation-", [article, normalized(finding.quote),
                 normalized(finding.affectedVersions).casefold(), str(finding.evidenceUrl), normalized(finding.summary)]))
-                for index, finding in enumerate(state.findings) if finding.id not in members]
+                for index, finding in enumerate(state.findings)]
     occurrences = {}
     for _, _, legacy_key in findings:
         occurrences[legacy_key] = occurrences.get(legacy_key, 0) + 1
+    links = {}
+    indexes = {}
     for index, finding, legacy_key in findings:
         snapshot = state.confirmationProblems.get(finding.id)
         if snapshot is None:
@@ -102,15 +106,37 @@ def targets_for(state, source):
             stable_key = identity("problem-vote-", [article, snapshot.key])
             compatible = occurrences[legacy_key] == 1 and not snapshot.requiresContext
             target = ConfirmationLink(stable_key, snapshot, legacy_key if compatible else None)
-        targets["finding:" + str(index)] = target
+        links[finding.id] = target
+        indexes[finding.id] = index
+        if finding.id not in members:
+            rule = state.confirmationRules.get(finding.id)
+            if rule:
+                target = ConfirmationLink(target.key, target.snapshot, target.legacy_key,
+                                          (identity("confirmation-", [article, rule]),))
+            targets["finding:" + str(index)] = target
+    for group in state.groups:
+        if not group.confirmationKey:
+            continue
+        group_key = identity("confirmation-", [article, group.confirmationKey])
+        group_members = [links[item] for item in group.findingIds if item in links
+                         and state.confirmationRules.get(item) == group.confirmationKey]
+        aliases = tuple(key for member in group_members for key in member.keys)
+        snapshot = next((member.snapshot for member in group_members if member.snapshot is not None), None)
+        target = ConfirmationLink(group_key, snapshot, aliases=aliases)
+        targets["group:" + group.id] = target
+        # Older extensions still confirm each visible finding by its index.
+        for item in group.findingIds:
+            if item in indexes and state.confirmationRules.get(item) == group.confirmationKey:
+                targets["finding:" + str(indexes[item])] = target
     return targets
 
 
 def counts(database, target_id, target, owner):
+    placeholders = ", ".join("?" for _ in target.keys)
     count, mine = database.execute(
-        """SELECT COUNT(DISTINCT owner_hash), COALESCE(MAX(owner_hash = ?), 0)
-           FROM problem_confirmations WHERE problem_key IN (?, ?)""",
-        (owner, target.key, target.legacy_key),
+        f"""SELECT COUNT(DISTINCT owner_hash), COALESCE(MAX(owner_hash = ?), 0)
+            FROM problem_confirmations WHERE problem_key IN ({placeholders})""",
+        (owner, *target.keys),
     ).fetchone()
     return Confirmation(id=target_id, count=count, confirmed=bool(mine))
 
@@ -149,8 +175,9 @@ def create_router(database_path: Path):
             if update.confirmed:
                 database.execute("INSERT OR IGNORE INTO problem_confirmations VALUES (?, ?)", (target.key, owner_hash))
             else:
-                database.execute("DELETE FROM problem_confirmations WHERE problem_key = ? AND owner_hash = ?",
-                                 (target.key, owner_hash))
+                placeholders = ", ".join("?" for _ in target.keys)
+                database.execute(f"DELETE FROM problem_confirmations WHERE owner_hash = ? AND problem_key IN ({placeholders})",
+                                 (owner_hash, *target.keys))
             if target.snapshot is not None:
                 database.execute("""INSERT OR IGNORE INTO confirmed_problems
                     SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM problem_confirmations WHERE problem_key = ?)""",

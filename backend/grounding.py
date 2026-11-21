@@ -33,7 +33,7 @@ class IssueGroup(BaseModel):
     summary: str = Field(min_length=1, max_length=1000)
     affectedVersions: str = Field(min_length=1, max_length=200)
     suggestion: GroupSuggestion | None = None
-    findingIds: list[str] = Field(min_length=2, max_length=80)
+    findingIds: list[str] = Field(min_length=2, max_length=600)
     citations: list[EvidenceCitation] = Field(min_length=1, max_length=8)
     confirmationKey: str | None = None
 
