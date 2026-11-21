@@ -18,9 +18,9 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import llm
 from .analysis import Finding, Segment
-from .article_check import (REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, CheckedProblem, ReviewCandidate, Scan, Suspect,
+from .article_check import (MIN_SCAN_SPLIT, REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, CheckedProblem, ReviewCandidate, Scan, Suspect,
                             anchored_position, article_windows, collect_sources, group_migrations, materialize_review,
-                            original_positions, review_candidates, review_window, same_problem, window_context)
+                            original_positions, review_candidates, review_window, same_problem, scan_split, window_context)
 from .confirmations import ProblemSnapshot, load_confirmed_problems, normalized
 from .evidence import Evidence
 from .source import ZhihuSource, content_key
@@ -29,6 +29,7 @@ from .grounding import IssueGroup
 
 logger = logging.getLogger(__name__)
 HISTORY_LIMIT = 20
+LONG_WINDOW_REVIEW_BATCH_SIZE = 4
 
 
 class CheckRequest(ZhihuSource):
@@ -94,6 +95,13 @@ class WindowResult:
     completed: bool = False
 
 
+@dataclass(frozen=True)
+class ScanSpan:
+    start: int
+    end: int
+    can_split: bool = True
+
+
 @dataclass
 class Job:
     state: CheckState
@@ -102,6 +110,7 @@ class Job:
     created: float
     windows: dict[int, WindowResult] = field(default_factory=dict)
     history: list[ProblemSnapshot] = field(default_factory=list)
+    spans: list[ScanSpan] = field(default_factory=list)
 
 
 FINISHED = {"completed", "skipped", "failed", "stopped"}
@@ -162,13 +171,16 @@ class CheckManager:
             if now - job.created >= self._ttl:
                 del self._jobs[identity]
 
-    def _update(self, identity: str, *, windows: dict[int, WindowResult] | None = None, **changes) -> bool:
+    def _update(self, identity: str, *, windows: dict[int, WindowResult] | None = None,
+                spans: list[ScanSpan] | None = None, **changes) -> bool:
         with self._lock:
             job = self._jobs.get(identity)
             if job is None or job.state.phase in FINISHED:
                 return False
             if windows is not None:
                 job.windows = windows
+            if spans is not None:
+                job.spans = spans
             for name, value in changes.items():
                 setattr(job.state, name, value)
             return True
@@ -207,7 +219,7 @@ class CheckManager:
                 state = previous.state.model_copy(deep=True, update={
                     "id": identity, "phase": "checking", "message": "正在补查未完成的正文…", "retryableWindows": 0,
                 })
-                job = Job(state, request, key, monotonic(), previous.windows.copy(), history)
+                job = Job(state, request, key, monotonic(), previous.windows.copy(), history, previous.spans.copy())
             else:
                 classify = request.automatic
                 state = CheckState(id=identity, phase="classifying" if classify else "checking",
@@ -265,8 +277,12 @@ class CheckManager:
         assert article_key is not None
         context = request.model_dump(include={"title", "errorReport", "targetEnvironment"}, exclude_none=True)
         windows = job.windows.copy()
+        spans = job.spans.copy() or [ScanSpan(start, start + len(text)) for start, text in article_windows(body)]
         checked = sum(window.completed for window in windows.values())
         failures = []
+        scan_timed_out = False
+        review_timed_out = False
+        scan_progress = ""
         sources_by_question = {}
         pending_history = {item.key for item in job.history[HISTORY_LIMIT:]}
         previous_positions = {}
@@ -285,7 +301,13 @@ class CheckManager:
             return collect_sources(suspect, body, request.evidence, secret, active=lambda: self._update(identity))
 
         with ThreadPoolExecutor(max_workers=4) as executor:
-            for start, text in article_windows(body):
+            index = 0
+            while index < len(spans):
+                span = spans[index]
+                index += 1
+                start, end = span.start, span.end
+                text = body[start:end]
+                long_window = len(text) >= MIN_SCAN_SPLIT or not span.can_split
                 previous = windows.get(start)
                 if previous is not None and previous.completed:
                     continue
@@ -301,31 +323,50 @@ class CheckManager:
                         suspect = Suspect(quote=item.quote, question=item.question, referenceUrl=item.evidenceUrl)
                         window_history.setdefault(key, []).append(ReviewCandidate(suspect, local_position, item))
                 candidates = []
-                failed = False
+                scan = None
+                scan_error = None
                 try:
                     scan = llm.model_response(Scan, settings, SCAN_PROMPT, {**current_context, "text": text}, timeout=45)
+                except HTTPException as error:
+                    logger.warning("Article scan window %s failed (%s)", start, type(error).__name__)
+                    scan_error = error
+                timed_out = isinstance(scan_error, llm.ModelTimeout)
+                reached_limit = scan is not None and (scan.isTutorial or not request.automatic) and len(scan.suspects) == SCAN_LIMIT
+                split = scan_split(text) if span.can_split and (timed_out or reached_limit) else None
+                if split is not None:
+                    middle = start + split
+                    index -= 1
+                    spans[index:index + 1] = [ScanSpan(start, middle, False), ScanSpan(middle, end, False)]
+                    windows.pop(start, None)
+                    scan_progress = "初筛超时，正在分段补查…" if timed_out else "正文较长，正在分段核对…"
+                    if not self._update(identity, phase="checking", message=scan_progress, total=len(spans)):
+                        return
+                    continue
+                failed = scan_error is not None
+                if scan_error is not None:
+                    failures.append(scan_error)
+                    scan_timed_out |= timed_out
+                if scan is not None:
                     result.tutorial = scan.isTutorial
                     if not request.automatic or scan.isTutorial:
                         matches, missing, truncated = review_candidates(text, scan.suspects)
-                        result.limited = truncated or len(scan.suspects) == SCAN_LIMIT
+                        result.limited = truncated or reached_limit
                         result.unlocated = missing
                         for suspect, position in matches:
                             key = (position, suspect.quote, normalized(suspect.question).casefold())
                             candidates.extend(window_history.pop(key, []) or [ReviewCandidate(suspect, position)])
-                except HTTPException as error:
-                    logger.warning("Article scan window %s failed (%s)", start, type(error).__name__)
-                    failures.append(error)
-                    failed = True
                 candidates.extend(item for items in window_history.values() for item in items)
                 locations = {(item.position, item.suspect.quote): _locate(
                     request, body, start + item.position, item.suspect.quote) for item in candidates}
                 candidates = [item for item in candidates if locations[item.position, item.suspect.quote] is not None]
                 result.unlocated += sum(location is None for location in locations.values())
-                try:
-                    for begin in range(0, len(candidates), REVIEW_BATCH_SIZE):
-                        if not self._update(identity, phase="checking", message="正在查找资料并复核版本问题…"):
-                            return
-                        batch = candidates[begin:begin + REVIEW_BATCH_SIZE]
+                batch_size = LONG_WINDOW_REVIEW_BATCH_SIZE if long_window else REVIEW_BATCH_SIZE
+                for begin in range(0, len(candidates), batch_size):
+                    message = scan_progress or "正在查找资料并复核版本问题…"
+                    if not self._update(identity, phase="checking", message=message):
+                        return
+                    batch = candidates[begin:begin + batch_size]
+                    try:
                         tasks = []
                         for candidate in batch:
                             suspect = candidate.suspect
@@ -336,7 +377,14 @@ class CheckManager:
                         sources = [task.result() for task in tasks]
                         if not self._update(identity):
                             return
-                        decision = review_window(text, current_context, batch, sources, reviewer)
+                        if long_window and any(not items for items in sources):
+                            supported = [(candidate, items) for candidate, items in zip(batch, sources) if items]
+                            result.insufficient = True
+                            if not supported:
+                                continue
+                            batch = [candidate for candidate, _ in supported]
+                            sources = [items for _, items in supported]
+                        decision = review_window(text, current_context, batch, sources, reviewer, compact=long_window)
                         reviewed, still_valid = materialize_review(decision, batch, sources, lambda pos, quote: locations[pos, quote],
                                                                   article=body, article_key=article_key, start=start)
                         result.problems.extend(reviewed)
@@ -344,11 +392,14 @@ class CheckManager:
                         result.reviewed = True
                         result.insufficient |= (decision.insufficientEvidence or any(not items for items in sources)
                                                 or len(reviewed) < len(decision.findings))
-                except HTTPException as error:
-                    logger.warning("Article review window %s failed (%s)", start, type(error).__name__)
-                    if not failed:
-                        failures.append(error)
-                    failed = True
+                    except HTTPException as error:
+                        logger.warning("Article review window %s failed (%s)", start, type(error).__name__)
+                        if not failed:
+                            failures.append(error)
+                        failed = True
+                        if not isinstance(error, llm.ModelTimeout):
+                            break
+                        review_timed_out = True
                 if failed:
                     if previous is None or not previous.reviewed or result.reviewed:
                         windows[start] = result
@@ -360,7 +411,10 @@ class CheckManager:
                     return
         results = [windows[start] for start in sorted(windows)]
         if failures and checked == 0 and not any(result.reviewed for result in results):
-            self._update(identity, phase="failed", message=str(failures[0].detail),
+            message = "教程初筛超时，请重新检查。" if scan_timed_out else str(failures[0].detail)
+            if review_timed_out and not scan_timed_out:
+                message = "教程复核超时，请重新检查。"
+            self._update(identity, spans=spans, phase="failed", message=message,
                          unverifiedConfirmations=len(pending_history))
             return
         tutorial_found = any(result.tutorial for result in results)
@@ -369,6 +423,10 @@ class CheckManager:
             return
         incomplete = bool(failures or request.omittedCharacters or any(result.limited for result in results))
         message = "部分正文未完成检查。" if incomplete else "版本检查已完成。"
+        if scan_timed_out:
+            message = "部分正文初筛超时。"
+        elif review_timed_out:
+            message = "部分正文复核超时。"
         valid_history = {key for result in results for key in result.valid_history}
         contradicted = [previous_positions[key] for key in valid_history]
         merged = []
@@ -381,7 +439,7 @@ class CheckManager:
             merged.append(replace(item, snapshot=prior) if prior else item)
         merged.sort(key=lambda problem: problem.position)
         groups, confirmation_rules = group_migrations(merged)
-        self._update(identity, windows=windows, phase="completed", message=message,
+        self._update(identity, windows=windows, spans=spans, phase="completed", message=message,
                      findings=[item.finding for item in merged],
                      groups=groups, confirmationRules=confirmation_rules,
                      confirmationProblems={item.finding.id: item.snapshot for item in merged},
