@@ -349,6 +349,28 @@ class CheckTests(unittest.TestCase):
         self.search.assert_not_called()
         self.fetch.assert_not_called()
 
+    def test_long_numpy_tutorial_checks_a_missed_dtype_alias_with_version_evidence(self):
+        removed = 'values = np.arange(8, dtype=np.int)'
+        body = '\n'.join(['import numpy as np', 'a' * 24_000, removed,
+                          'fixed = np.arange(8, dtype=np.int32)', '    # dtype=np.int'])
+
+        def respond(_base, _key, _model, _prompt, data, **kwargs):
+            if 'candidates' not in data:
+                return {'isTutorial': True, 'suspects': []}
+            row, = data['candidates']
+            self.assertEqual(row['quote'], removed)
+            source, = row['sources']
+            self.assertIn('1.24.0-notes', source['url'])
+            return {'findings': [{'candidate': row['candidate'], 'needsUpdate': True, 'sourceId': source['id'],
+                                  'summary': 'np.int 已移除', 'affectedVersions': 'NumPy 1.24+',
+                                  'suggestion': 'dtype=int'}], 'insufficientEvidence': False}
+
+        self.classify.side_effect = respond
+        state = self.start({**payload(0), 'text': body})
+        self.assertEqual([item['quote'] for item in state['findings']], [removed])
+        self.assertEqual(state['findings'][0]['offset'], body.index(removed))
+        self.assertEqual(article_check.numpy_dtype_suspects(removed, 'import another_package as np'), [])
+
     def test_repeated_occurrences_use_bounded_review_batches(self):
         quote = "start = time.clock()"
         review_sizes = []

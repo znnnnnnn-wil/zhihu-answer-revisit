@@ -20,7 +20,8 @@ from . import llm
 from .analysis import Finding, Segment
 from .article_check import (MIN_SCAN_SPLIT, REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, CheckedProblem, ReviewCandidate, Scan, Suspect,
                             anchored_position, article_windows, collect_sources, group_migrations, materialize_review,
-                            original_positions, review_candidates, review_window, same_problem, scan_split, window_context)
+                            numpy_dtype_suspects, original_positions, review_candidates, review_window, same_problem,
+                            scan_split, window_context)
 from .confirmations import ProblemSnapshot, load_confirmed_problems, normalized
 from .evidence import Evidence
 from .source import ZhihuSource, content_key
@@ -349,7 +350,10 @@ class CheckManager:
                 if scan is not None:
                     result.tutorial = scan.isTutorial
                     if not request.automatic or scan.isTutorial:
-                        matches, missing, truncated = review_candidates(text, scan.suspects)
+                        dtype_suspects = numpy_dtype_suspects(text, body) if long_window else []
+                        dtype_quotes = {suspect.quote for suspect in dtype_suspects}
+                        suspects = dtype_suspects + [suspect for suspect in scan.suspects if suspect.quote not in dtype_quotes]
+                        matches, missing, truncated = review_candidates(text, suspects)
                         result.limited = truncated or reached_limit
                         result.unlocated = missing
                         for suspect, position in matches:
