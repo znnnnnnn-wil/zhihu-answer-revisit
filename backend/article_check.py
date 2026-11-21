@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import zip_longest
+import ast
 import re
 from urllib.parse import urlsplit
 
@@ -11,7 +12,7 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError, field_valida
 from . import llm
 from .analysis import Finding
 from .confirmations import ProblemSnapshot, normalized
-from .evidence import NUMPY_INT_URL, TIME_CLOCK_URL, Evidence, SearchQuery, known_evidence, search_one
+from .evidence import NUMPY_INT_URL, SELENIUM_LOCATOR_URL, TIME_CLOCK_URL, Evidence, SearchQuery, known_evidence, search_one
 from .grounding import EvidenceCitation, EvidenceRecord, IssueGroup, identity, make_record
 from .reference_fetch import fetch_reference
 
@@ -240,6 +241,50 @@ def numpy_dtype_suspects(text: str, article: str) -> list[Suspect]:
             for quote in list(quotes)[:MAX_REVIEW_CANDIDATES + 1]]
 
 
+def selenium_locator_lines(text: str) -> dict[tuple[str, int], int]:
+    locations = {}
+    pattern = r"(?m)^from selenium import webdriver[ \t]*\n(?:(?!^from selenium import webdriver\b)[\s\S])*?^\w+\.quit\(\)[ \t]*(?=\n|$)"
+    for block in re.finditer(pattern, text):
+        if "find_element_by_id" not in block[0]:
+            continue
+        try:
+            statements = ast.parse(block[0]).body
+        except SyntaxError:
+            continue
+        lines = block[0].splitlines(keepends=True)
+        positions = [block.start()]
+        for line in lines:
+            positions.append(positions[-1] + len(line))
+        drivers: dict[str, int] = {}
+        for statement in statements[1:]:
+            if isinstance(statement, ast.Expr):
+                for call in ast.walk(statement.value):
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                            and call.func.attr == "find_element_by_id" and isinstance(call.func.value, ast.Name)
+                            and call.func.value.id in drivers and call.lineno == call.end_lineno
+                            == statement.lineno == statement.end_lineno):
+                        line = lines[call.lineno - 1].rstrip()
+                        if len(line) <= 2000:
+                            locations[line, positions[call.lineno - 1]] = drivers[call.func.value.id]
+                continue
+            rebound = {node.id for node in ast.walk(statement)
+                       if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))}
+            if isinstance(statement, (ast.Import, ast.ImportFrom)):
+                rebound.update(alias.asname or alias.name.split('.')[0] for alias in statement.names)
+            if "webdriver" in rebound:
+                break
+            for name in rebound:
+                drivers.pop(name, None)
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+                target, value = statement.targets[0], statement.value
+                if (isinstance(target, ast.Name) and isinstance(value, ast.Call)
+                        and isinstance(value.func, ast.Attribute) and isinstance(value.func.value, ast.Name)
+                        and value.func.value.id == "webdriver"
+                        and value.func.attr in {"Chrome", "Edge", "Firefox", "Safari", "Remote"}):
+                    drivers[target.id] = positions[statement.lineno - 1]
+    return locations
+
+
 def review_candidates(text: str, suspects: list[Suspect]) -> tuple[list[tuple[Suspect, int]], int, bool]:
     matches = [original_positions(text, suspect.quote) for suspect in suspects]
     unlocated = sum(not positions for positions in matches)
@@ -254,10 +299,29 @@ def review_candidates(text: str, suspects: list[Suspect]) -> tuple[list[tuple[Su
         suspects = [*suspects, *extra_suspects]
         matches.extend(original_positions(text, item.quote) for item in extra_suspects)
     candidates: dict[tuple[str, str, int], tuple[Suspect, int]] = {}
+    selenium_ranges = []
+    if any("find_element_by_id" in suspect.quote for suspect in suspects):
+        lines = selenium_locator_lines(text)
+        confirmed_instances = {instance for (line, offset), instance in lines.items()
+                               if any("find_element_by_id" in suspect.quote
+                                      and any(offset <= start and start + len(suspect.quote) <= offset + len(line)
+                                              for start in positions)
+                                      for suspect, positions in zip(suspects, matches))}
+        for (line, offset), instance in lines.items():
+            if instance in confirmed_instances:
+                question = "Selenium Python 4.3 find_element_by_id removal By.ID"
+                candidates[line, question.casefold(), offset] = (Suspect(quote=line, question=question,
+                                                                         referenceUrl=SELENIUM_LOCATOR_URL), offset)
+                selenium_ranges.append((offset, offset + len(line)))
+                if len(candidates) == MAX_REVIEW_CANDIDATES:
+                    return list(candidates.values()), unlocated, True
     # Give each distinct suspect a slot before taking its later occurrences.
     for row in zip_longest(*matches):
         for suspect, position in zip(suspects, row):
             if position is None:
+                continue
+            if "find_element_by_id" in suspect.quote and any(
+                    start <= position and position + len(suspect.quote) <= end for start, end in selenium_ranges):
                 continue
             key = (suspect.quote, suspect.question.strip().casefold(), position)
             if key in candidates:
@@ -357,6 +421,12 @@ def materialize_review(review: Review, candidates: list[ReviewCandidate], source
         if evidence_quote and evidence_quote not in source.excerpt[:1800]:
             evidence_quote = None
         migration = item.migration
+        selenium_locator = (suspect.referenceUrl == SELENIUM_LOCATOR_URL and str(source.url) == SELENIUM_LOCATOR_URL
+                            and source.origin in {"builtin", "fetched"}
+                            and "find_element" in item.suggestion and "By.ID" in item.suggestion)
+        if selenium_locator:
+            migration = Migration(original="find_element_by_id", target="find_element.by_id", scope="python:selenium>=4.3.0",
+                                  replacement="导入 from selenium.webdriver.common.by import By，将 find_element_by_id(id) 改为 find_element(By.ID, id)。")
         clock_replacement = None
         if (str(source.url) == TIME_CLOCK_URL and source.origin in {"builtin", "fetched"}
                 and CLOCK_LINE.fullmatch(suspect.quote)):
@@ -370,6 +440,9 @@ def materialize_review(review: Review, candidates: list[ReviewCandidate], source
                                                   "开始和结束计时应使用同一个函数。")
         summary = "Python 3.8 移除了 time.clock()" if clock_replacement else item.summary
         affected_versions = "Python 3.8 及以上" if clock_replacement else item.affectedVersions
+        if selenium_locator:
+            summary = "Selenium Python 4.3.0 移除了 find_element_by_id()"
+            affected_versions = "Selenium Python 4.3.0 及以上"
         finding = Finding(segmentId=segment_id, offset=offset, quote=suspect.quote, summary=summary,
                           affectedVersions=affected_versions, suggestion=item.suggestion, evidenceUrl=source.url,
                           followAlong=item.followAlong, evidenceQuote=evidence_quote)
@@ -378,6 +451,8 @@ def materialize_review(review: Review, candidates: list[ReviewCandidate], source
                                                           normalized(item.affectedVersions).casefold()])
         if clock_replacement:
             issue_code = "python.time.clock:removed:3.8"
+        if selenium_locator:
+            issue_code = "selenium.webdriver.find_element_by_id:removed:4.3.0"
         prior = candidate.previous
         end = position + len(suspect.quote)
         before = article[max(0, position - ANCHOR_SIZE):position]
@@ -392,8 +467,8 @@ def materialize_review(review: Review, candidates: list[ReviewCandidate], source
                 quote=suspect.quote, before=before, after=after, question=suspect.question, issueCode=issue_code,
                 affectedVersions=affected_versions, evidenceUrl=str(source.url), requiresContext=needs_context,
             )
-        if clock_replacement:
-            # This fixed rule is covered by the Python 3.8 release notes.
+        if clock_replacement or selenium_locator:
+            # The fixed migration rule is covered by the official release notes.
             citation = EvidenceCitation(evidenceId=source.id, quote=evidence_quote or source.excerpt[:400])
         elif (migration and source.origin in {"builtin", "fetched"} and evidence_quote
               and re.fullmatch(r"[a-z0-9_.]+:[a-z0-9_-]+:[0-9][a-z0-9_.+-]*", item.issueCode)
