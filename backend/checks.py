@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import llm
 from .analysis import Finding, Segment
 from .article_check import (REVIEW_BATCH_SIZE, SCAN_LIMIT, SCAN_PROMPT, CheckedProblem, ReviewCandidate, Scan, Suspect,
-                            anchored_position, article_windows, collect_sources, materialize_review,
+                            anchored_position, article_windows, collect_sources, group_migrations, materialize_review,
                             original_positions, review_candidates, review_window, same_problem, window_context)
 from .confirmations import ProblemSnapshot, load_confirmed_problems, normalized
 from .evidence import Evidence
@@ -77,6 +77,7 @@ class CheckState(BaseModel):
     retryableWindows: int = 0
     unverifiedConfirmations: int = 0
     confirmationProblems: dict[str, ProblemSnapshot] = Field(default_factory=dict, exclude=True)
+    confirmationRules: dict[str, str] = Field(default_factory=dict, exclude=True)
     checked: int = 0
     total: int
 
@@ -378,8 +379,11 @@ class CheckManager:
                 continue
             prior = next((old for old, pos in previous_positions.values() if same_problem(item, pos, old)), None)
             merged.append(replace(item, snapshot=prior) if prior else item)
+        merged.sort(key=lambda problem: problem.position)
+        groups, confirmation_rules = group_migrations(merged)
         self._update(identity, windows=windows, phase="completed", message=message,
                      findings=[item.finding for item in merged],
+                     groups=groups, confirmationRules=confirmation_rules,
                      confirmationProblems={item.finding.id: item.snapshot for item in merged},
                      unverifiedConfirmations=len(pending_history - {item.snapshot.key for item in merged} - valid_history),
                      insufficientEvidence=any(result.insufficient for result in results),

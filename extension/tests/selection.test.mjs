@@ -50,7 +50,7 @@ test('事实标记使用准确标题或段落，拒绝缺失锚点和重复引�
   }
 });
 
-test('使用各自的 UTF-16 偏移在同一代码块标记重复引文', { skip: !browser }, () => {
+test('使用各自的 UTF-16 偏移标记并跳转到同一代码块的四处重复引文', { skip: !browser }, () => {
   const prefix = join(tmpdir(), 'zhihu-repeat-location-');
   const directory = mkdtempSync(prefix);
   try {
@@ -61,12 +61,16 @@ test('使用各自的 UTF-16 偏移在同一代码块标记重复引文', { skip
   <span id="first">start</span> = <span>time</span>.clock()
   second
   <span id="second">start</span> = <span>time</span>.clock()
+  third
+  <span id="third">start</span> = <span>time</span>.clock()
+  fourth
+  <span id="fourth">start</span> = <span>time</span>.clock()
       </code></pre></article><pre id="result"></pre><script>
       const api = ${browserModule('src/content.ts')};
       Object.defineProperty(document, 'URL', { value: 'https://zhuanlan.zhihu.com/p/123' });
       const [{ text, target }] = api.readContentRuns();
       const quote = 'start = time.clock()';
-      const offsets = [text.indexOf(quote), text.lastIndexOf(quote)];
+      const offsets = Array.from(text.matchAll(/start = time\\.clock\\(\\)/g), match => match.index);
       const findings = offsets.map((_, index) => ({ id: String(index), sourceUrl: document.URL,
         quote, summary: 'Changed', affectedVersions: '3.8+', suggestion: 'Use perf_counter' }));
       const positions = offsets.map((offset, index) => ({ id: String(index), target,
@@ -74,10 +78,12 @@ test('使用各自的 UTF-16 偏移在同一代码块标记重复引文', { skip
       const marked = api.renderCorrections(findings, () => {}, positions);
       const ranges = Array.from(CSS.highlights.get('zhihu-revisit-quote') ?? [], range =>
         [range.startContainer.parentElement.id, range.toString()]);
+      const scrollTargets = [];
+      window.scrollBy = ({ top }) => scrollTargets.push(top);
       const located = positions.map(({ anchor }) => api.locateCorrection(findings[0], target, true, anchor));
       const shifted = { offset: offsets[0] + 1, runIndex: 0 };
       const invalid = api.locateCorrection(findings[0], target, true, shifted);
-      document.getElementById('result').textContent = JSON.stringify({ marked, ranges, located, invalid });
+      document.getElementById('result').textContent = JSON.stringify({ marked, ranges, located, invalid, scrollTargets });
       </script>`);
     const run = spawnSync(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--disable-background-networking',
       '--user-data-dir=' + join(directory, 'profile'), '--dump-dom', pathToFileURL(fixture).href,
@@ -85,10 +91,14 @@ test('使用各自的 UTF-16 偏移在同一代码块标记重复引文', { skip
     assert.equal(run.status, 0, run.error?.message || run.stderr);
     const output = run.stdout.match(/<pre id="result">(.*?)<\/pre>/s);
     assert.ok(output, '未找到浏览器测试结果');
-    assert.deepEqual(JSON.parse(output[1]), {
-      marked: 2, ranges: [['first', 'start = time.clock()'], ['second', 'start = time.clock()']],
-      located: [true, true], invalid: false,
+    const { scrollTargets, ...result } = JSON.parse(output[1]);
+    assert.deepEqual(result, {
+      marked: 4,
+      ranges: ['first', 'second', 'third', 'fourth'].map(id => [id, 'start = time.clock()']),
+      located: [true, true, true, true], invalid: false,
     });
+    assert.equal(new Set(scrollTargets).size, 4);
+    assert.deepEqual(scrollTargets, [...scrollTargets].sort((first, second) => first - second));
   } finally {
     assert.ok(directory.startsWith(prefix));
     rmSync(directory, { recursive: true, force: true });

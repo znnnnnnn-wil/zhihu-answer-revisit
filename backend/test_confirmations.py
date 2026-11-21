@@ -36,13 +36,13 @@ class ConfirmationTests(unittest.TestCase):
         self.manager = self.app.state.check_manager
         stack.enter_context(patch.object(self.manager._executor, "submit"))
 
-    def task(self, findings=None, groups=None, source=SOURCE, phase="completed", problems=None):
+    def task(self, findings=None, groups=None, source=SOURCE, phase="completed", problems=None, rules=None):
         request = CheckRequest(sourceUrl=source, segments=[{"id": "step", "text": "cooldown 10"}], automatic=False)
         state = self.manager.start(request)
         with self.manager._lock:
             self.manager._jobs[state.id].state = state.model_copy(update={
                 "phase": phase, "findings": findings or [finding()], "groups": groups or [],
-                "confirmationProblems": problems or {}})
+                "confirmationProblems": problems or {}, "confirmationRules": rules or {}})
         return state.id
 
     def put(self, task, confirmed=True, owner=OWNER, target="finding:0"):
@@ -164,6 +164,31 @@ class ConfirmationTests(unittest.TestCase):
         retry = self.task(changed, new_groups)
         target = self.read(retry).json()["targets"][0]
         self.assertEqual((target["count"], target["confirmed"]), (1, True))
+
+    def test_group_confirmation_counts_distinct_old_members_and_withdraws_for_owner(self):
+        rows = [finding("old method one"), finding("old method two")]
+        snapshots = {item.id: self.problem(key=f"member-{index}", quote=item.quote)
+                     for index, item in enumerate(rows)}
+        individual = self.task(rows, problems=snapshots)
+        self.put(individual, target="finding:0")
+        self.put(individual, target="finding:1")
+        self.put(individual, owner="b" * 32, target="finding:1")
+
+        proposal = group(members=[item.id for item in rows])
+        groups = validate_groups(ReviewDecision.model_validate({"groups": [proposal]}), rows, [record()])
+        rule = groups[0].confirmationKey
+        rules = {item.id: rule for item in rows}
+        merged = self.task(rows, groups, problems=snapshots, rules=rules)
+        target = "group:" + groups[0].id
+        merged_targets = self.read(merged).json()["targets"]
+        self.assertEqual({item["id"] for item in merged_targets}, {target, "finding:0", "finding:1"})
+        self.assertTrue(all((item["count"], item["confirmed"]) == (2, True) for item in merged_targets))
+        self.assertEqual(self.put(merged, owner="b" * 32, target="finding:0").json()["count"], 2)
+        self.assertEqual(self.put(merged, owner="c" * 32, target=target).json()["count"], 3)
+        self.assertEqual(self.put(merged, False, target=target).json(), {"id": target, "count": 2, "confirmed": False})
+        self.assertTrue(self.read(merged, owner="b" * 32).json()["targets"][0]["confirmed"])
+        single = self.task(rows[:1], problems=snapshots, rules=rules)
+        self.assertTrue(self.read(single, owner="c" * 32).json()["targets"][0]["confirmed"])
 
     def test_active_unknown_and_invalid_requests_are_rejected(self):
         task = self.task()

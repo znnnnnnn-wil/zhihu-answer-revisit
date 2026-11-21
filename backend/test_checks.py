@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import article_check, checks, llm
+from backend.confirmations import ProblemSnapshot
 from backend.evidence import Evidence
 from backend.grounding import make_record
 from backend.main import create_app
@@ -285,6 +286,57 @@ class CheckTests(unittest.TestCase):
                 self.assertEqual({finding["evidenceUrl"] for finding in findings}, {
                     "https://docs.python.org/3/whatsnew/3.8.html#api-and-feature-removals"})
                 self.fetch.assert_called_once()
+
+    def test_clock_migration_groups_four_locations_with_different_review_wording(self):
+        start, end = "start = time.clock()", "end = time.clock()"
+        body = f"🐍 浅拷贝示例\nimport time\n{start}\ncopy(data)\n{end}\n\n深拷贝示例\n{start}\ndeepcopy(data)\n{end}"
+
+        def review(_base, _key, _name, _prompt, data, **kwargs):
+            if "candidates" not in data:
+                return {"isTutorial": True, "suspects": [
+                    {"quote": start, "question": "Python time.clock removal"}
+                ]}
+            return {"findings": [
+                {"candidate": row["candidate"], "needsUpdate": True, "sourceId": row["sources"][0]["id"],
+                 "summary": f"计时写法 {row['candidate']} 需要更新", "affectedVersions": "Python 3.8+",
+                 "issueCode": row.get("previousIssue", {}).get("issueCode", ""),
+                 "suggestion": f"改为 {row['quote'].split(' = ')[0]} = time.perf_counter()"}
+                for row in data["candidates"]
+            ], "insufficientEvidence": False}
+
+        self.classify.side_effect = review
+        state = self.start({**payload(0, automatic=False), "text": body})
+        self.assertEqual(state["phase"], "completed")
+        self.assertEqual([item["quote"] for item in state["findings"]], [start, end, start, end])
+        offsets = [position + 1 for position in (body.index(start), body.index(end), body.rindex(start), body.rindex(end))]
+        self.assertEqual([item["offset"] for item in state["findings"]], offsets)
+        group, = state["groups"]
+        self.assertEqual(group["findingIds"], [item["id"] for item in state["findings"]])
+        self.assertEqual(group["summary"], "Python 3.8 移除了 time.clock()")
+        self.assertIn("time.perf_counter()", group["suggestion"])
+
+        first_position = body.index(start)
+        history = ProblemSnapshot(key="prior-clock", quote=start, before=body[:first_position], after="\ncopy(data)",
+                                  question="Python time.clock removal", issueCode="time.clock:removed:3.8",
+                                  affectedVersions="Python 3.8+", evidenceUrl=state["findings"][0]["evidenceUrl"],
+                                  requiresContext=True)
+        with patch.object(checks, "load_confirmed_problems", return_value=[history]):
+            refreshed = self.start({**payload(0, automatic=False), "text": body})
+        self.assertEqual(refreshed["groups"][0]["confirmationKey"], group["confirmationKey"])
+        saved, _ = self.manager.confirmation_snapshot(refreshed["id"])
+        self.assertEqual(saved.confirmationProblems[refreshed["findings"][0]["id"]].key, history.key)
+
+        def review_cpu_time(*args, **kwargs):
+            response = review(*args, **kwargs)
+            for finding in response.get("findings", [])[:2]:
+                finding["suggestion"] = finding["suggestion"].replace("perf_counter", "process_time")
+            return response
+
+        self.classify.side_effect = review_cpu_time
+        state = self.start({**payload(0, automatic=False), "text": body})
+        self.assertEqual([len(group["findingIds"]) for group in state["groups"]], [2, 2])
+        self.assertIn("time.process_time()", state["groups"][0]["suggestion"])
+        self.assertIn("time.perf_counter()", state["groups"][1]["suggestion"])
 
     def test_missing_quote_is_a_location_issue(self):
         self.classify.return_value = {"isTutorial": True, "suspects": [
