@@ -1,5 +1,5 @@
 import { browser } from 'wxt/browser';
-import { findCorrectionTarget, locateCorrection, readContentRuns, readDiagnosisSelection, renderCorrections } from '../src/content';
+import { checkedQuotePosition, findCorrectionTarget, locateCorrection, readContentRuns, readDiagnosisSelection, renderCorrections } from '../src/content';
 import { isActiveCheck, isPageRequest, isZhihuContent } from '../src/protocol';
 import { sendRuntimeMessage } from '../src/messaging';
 import { createCheckRunner } from '../src/check-runner';
@@ -148,27 +148,11 @@ export default defineContentScript({
       }, 1200);
     }
 
-    function checkedPosition(segmentId: string, quote: string, offset?: number | null) {
-      if (offset == null) return { target: checkTargets.get(segmentId)?.target };
-      let start = 0;
-      for (const segment of checkSegments) {
-        const localOffset = offset - start;
-        if (localOffset < 0) return;
-        if (localOffset < segment.text.length) {
-          const location = checkTargets.get(segment.id);
-          if (location?.target && segment.text.startsWith(quote, localOffset)) {
-            return { target: location.target, anchor: { offset: localOffset, runIndex: location.runIndex } };
-          }
-          return;
-        }
-        start += segment.text.length + 2;
-      }
-    }
-
     function render() {
       renderCorrections(findings, correction => {
         void sendRuntimeMessage({ type: 'open-correction', correction, serviceUrl }).catch(console.warn);
-      }, findings.map(item => ({ id: item.id, ...checkedPosition(item.segmentId, item.quote, item.offset) })));
+      }, findings.map(item => ({ id: item.id,
+        ...checkedQuotePosition(checkSegments, checkTargets, item.segmentId, item.quote, item.offset) })));
     }
 
     async function refresh() {
@@ -286,9 +270,9 @@ export default defineContentScript({
           && !!state && !isActiveCheck(state) && state.id === message.checkId;
         const finding = current ? state.findings.find(item => item.segmentId === message.segmentId
           && item.quote === message.quote && (item.offset ?? null) === (message.offset ?? null)) : undefined;
-        const position = finding ? checkedPosition(finding.segmentId, finding.quote, finding.offset) : undefined;
+        const position = finding && checkedQuotePosition(checkSegments, checkTargets, finding.segmentId, finding.quote, finding.offset);
         respond({ located: !!position?.target && locateCorrection({ sourceUrl: message.url, quote: message.quote },
-          position.target, true, position.anchor) });
+          position.target, true, position.anchor, position.parts) });
       }
       if (message.type === 'refresh-corrections') {
         void refresh().then(() => respond({ refreshed: true }));
