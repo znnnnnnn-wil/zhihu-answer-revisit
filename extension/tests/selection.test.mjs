@@ -9,6 +9,70 @@ import { browserModule } from './helpers/browser-module.mjs';
 
 const browser = process.env.ZHIHU_TEST_BROWSER;
 
+test('跨段引文按全文偏移跳转并高亮各段，对重复引文保留正确位置', { skip: !browser }, () => {
+  const prefix = join(tmpdir(), 'zhihu-cross-paragraph-');
+  const directory = mkdtempSync(prefix);
+  try {
+    const fixture = join(directory, 'cross-paragraph.html');
+    writeFileSync(fixture, `<!doctype html><meta charset="utf-8">
+      <article class="Post-RichText">
+        <p>🐍 教程</p>
+        <p>new Vue({</p><p>el: '#app',</p><p>data: {}</p>
+        <p>另一个例子</p>
+        <p id="opening">new <em>Vue</em>({</p><p id="mount">el: '#app',</p><p id="data">data: {}</p>
+      </article><textarea id="result"></textarea><script>
+      const api = ${browserModule('src/content.ts')};
+      Object.defineProperty(document, 'URL', { value: 'https://zhuanlan.zhihu.com/p/123' });
+      const targets = new Map();
+      const segments = api.readContentRuns().map(({text,target}, index) => {
+        const id = String(index);
+        targets.set(id,{target,runIndex:0});
+        return {id,text};
+      });
+      const article = segments.map(segment => segment.text).join('\\n\\n');
+      const quote = "Vue({\\n\\nel: '#app',\\n\\ndata:";
+      const offset = article.lastIndexOf(quote);
+      const result = { id:'cross-paragraph', sourceUrl:document.URL, quote, summary:'fixture',
+        suggestion:'', affectedVersions:'fixture', evidenceUrl:'https://example.com' };
+      const position = api.checkedQuotePosition(segments, targets, 'article', quote, offset);
+      const marked = api.renderCorrections([result], () => {}, [{id:result.id,...position}]);
+      const ranges = Array.from(CSS.highlights.get('zhihu-revisit-quote') ?? [],
+        range => [range.commonAncestorContainer.parentElement.closest('p')?.id ?? range.commonAncestorContainer.id,range.toString()]);
+      const located = api.locateCorrection(result, position.target, true, position.anchor, position.parts);
+      const mismatched = !api.checkedQuotePosition(segments, targets, 'article', quote, offset + 1);
+      const opening = document.getElementById('opening');
+      const mount = document.getElementById('mount');
+      const gap = document.createElement('p');
+      gap.textContent = '新插入的正文';
+      mount.before(gap);
+      const moved = api.locateCorrection(result, position.target, true, position.anchor, position.parts);
+      gap.remove();
+      const suffix = document.createTextNode(' inserted');
+      opening.append(suffix);
+      const extended = api.locateCorrection(result, position.target, true, position.anchor, position.parts);
+      suffix.remove();
+      mount.textContent = "el: '#other',";
+      const stale = api.locateCorrection(result, position.target, true, position.anchor, position.parts);
+      const discarded = api.renderCorrections([result], () => {}, [{id:result.id,...position}]);
+      document.getElementById('result').textContent = JSON.stringify({marked,ranges,located,mismatched,moved,extended,stale,discarded});
+      </script>`);
+    const run = spawnSync(browser, ['--headless=new', '--disable-gpu', '--no-first-run',
+      '--disable-background-networking', '--user-data-dir=' + join(directory, 'profile'),
+      '--dump-dom', pathToFileURL(fixture).href],
+    { windowsHide: true, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(run.status, 0, run.error?.message || run.stderr);
+    const output = run.stdout.match(/<textarea id="result">(.*?)<\/textarea>/s);
+    assert.ok(output, '未找到浏览器测试结果');
+    assert.deepEqual(JSON.parse(output[1]), {
+      marked: 1, ranges: [['opening', 'Vue({'], ['mount', "el: '#app',"], ['data', 'data:']],
+      located: true, mismatched: true, moved: false, extended: false, stale: false, discarded: 0,
+    });
+  } finally {
+    assert.ok(directory.startsWith(prefix));
+    rmSync(directory, {recursive:true,force:true});
+  }
+});
+
 test('事实标记使用准确标题或段落，拒绝缺失锚点和重复引文', { skip: !browser }, () => {
   const directory = mkdtempSync(join(tmpdir(), 'zhihu-fact-location-'));
   try {
