@@ -43,6 +43,7 @@ def trusted_hosts() -> set[str]:
 
 PANDAS_APPEND_URL = "https://pandas.pydata.org/docs/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
 NUMPY_INT_URL = "https://numpy.org/doc/1.24/release/1.24.0-notes.html#expired-deprecations"
+SELENIUM_LOCATOR_URL = "https://github.com/SeleniumHQ/selenium/blob/selenium-4.3.0/py/CHANGES#L1-L2"
 LEGACY_PANDAS_APPEND_URL = "https://pandas.pydata.org/pandas-docs/version/2.0.0/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes"
 
 
@@ -82,6 +83,11 @@ def known_evidence(text: str, *, library_context: str = "") -> list[Evidence]:
         evidence.append(Evidence(url=NUMPY_INT_URL, excerpt=(
             "NumPy 1.24 expired the deprecation of np.int, an alias for the Python built-in int. "
             "Use int for the same alias behavior, or specify a dtype when a particular bit width is required."
+        )))
+    if "selenium" in library_text.casefold() and re.search(r"\bfind_element_by_id\b", text):
+        evidence.append(Evidence(url=SELENIUM_LOCATOR_URL, excerpt=(
+            "Selenium Python 4.3.0 removed the deprecated find_element_by_* methods. "
+            "Replace find_element_by_id(value) with find_element(By.ID, value)."
         )))
     if re.search(r"\btime\.clock\s*\(", text):
         evidence.append(Evidence(

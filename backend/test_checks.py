@@ -371,6 +371,35 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(state['findings'][0]['offset'], body.index(removed))
         self.assertEqual(article_check.numpy_dtype_suspects(removed, 'import another_package as np'), [])
 
+    def test_selenium_missing_locator_lines_are_independently_reviewed_and_grouped(self):
+        calls = ['driver.find_element_by_id("username").send_keys("name")',
+                 'driver.find_element_by_id("password").send_keys("example")',
+                 'driver.find_element_by_id("login").click()']
+        skipped = 'driver.find_element_by_id("control")'
+        body = '\n'.join(['from selenium import webdriver', 'driver = webdriver.Chrome()', *calls,
+                          skipped, '# driver.find_element_by_id("comment")',
+                          'print(\'driver.find_element_by_id("string")\')',
+                          'other = webdriver.Chrome()', 'other.find_element_by_id("unrelated")',
+                          'driver = other', 'driver.find_element_by_id("rebound")', 'other.quit()'])
+
+        def respond(_base, _key, _model, _prompt, data, **kwargs):
+            if 'candidates' not in data:
+                return {'isTutorial': True, 'suspects': [
+                    {'quote': 'driver.find_element_by_id("username")', 'question': 'Selenium compatibility'}]}
+            rows = data['candidates']
+            self.assertEqual([row['quote'] for row in rows], [*calls, skipped])
+            return {'findings': [{'candidate': row['candidate'], 'needsUpdate': True,
+                                  'sourceId': row['sources'][0]['id'], 'summary': '升级定位调用',
+                                  'affectedVersions': '4.3.0+', 'suggestion': '改为 find_element(By.ID, id)'}
+                                 for row in rows if row['quote'] != skipped], 'insufficientEvidence': False}
+
+        self.classify.side_effect = respond
+        state = self.start({**payload(0), 'text': body})
+        self.assertEqual([item['quote'] for item in state['findings']], calls)
+        group, = state['groups']
+        self.assertEqual(group['findingIds'], [item['id'] for item in state['findings']])
+        self.assertEqual(group['affectedVersions'], 'Selenium Python 4.3.0 及以上')
+
     def test_repeated_occurrences_use_bounded_review_batches(self):
         quote = "start = time.clock()"
         review_sizes = []
