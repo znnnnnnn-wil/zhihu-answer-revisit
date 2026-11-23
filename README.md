@@ -10,6 +10,8 @@
 2. 打开[示例教程][tutorial]，点击工具栏中的「知乎旧答案回访」，进入侧栏的「服务设置」。填入演示服务地址 `https://59.110.105.35`，点击「保存地址」并允许访问。
 3. 刷新教程页，等待自动检查完成，或在侧栏点击「检查教程版本」。在「版本提醒」中查看受影响版本、改法和参考来源。点击提醒标题，可跳到对应代码。
 
+如果 Pandas 示例打不开，可以打开[浅拷贝教程][demo-clock]或[键盘输入教程][demo-input]，再点击侧栏的「检查教程版本」。两篇的演示结果已提前核对，浅拷贝教程有 1 张提醒卡、4 处定位，键盘输入教程有 2 张提醒卡、3 处定位。
+
 自动检查默认开启，可在「服务设置」中关闭。整篇检查会将读取到的教程正文发送给所选后端，选段求助会发送选中的文字和你填写的信息。服务会调用模型处理，请先移除报错中的密钥等敏感信息。
 
 ## 跟做前看提醒，卡住时问原文
@@ -77,4 +79,6 @@ npm.cmd run build
 
 [download]: https://59.110.105.35/downloads/zhihu-answer-revisit-0.1.0-e2dea71.zip
 [tutorial]: https://zhuanlan.zhihu.com/p/408572173
+[demo-clock]: https://www.zhihu.com/en/article/581277955
+[demo-input]: https://www.zhihu.com/en/article/602235183
 [pandas]: https://pandas.pydata.org/docs/whatsnew/v2.0.0.html#removal-of-prior-version-deprecations-changes
