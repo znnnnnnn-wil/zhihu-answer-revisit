@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { browser } from 'wxt/browser';
+import AuthorComment from './AuthorComment.vue';
+import { formatAuthorComment } from '../../src/sidepanel/author-comment';
 import { findingCards as buildFindingCards } from '../../src/sidepanel/finding-groups';
 import { safeLink } from '../../src/sidepanel/safe-link';
 import { usePageSession } from '../../src/sidepanel/use-page-session';
@@ -25,8 +27,14 @@ const {
   confirmations, confirming, confirmationStatus, confirmationErrors, refreshConfirmations, toggleConfirmation,
 } = useConfirmations(session);
 const findingCards = computed(() => buildFindingCards(findings.value, groups.value).map(card => ({
-  ...card, item: card.members[0]!.item, targetId: card.id,
+  ...card, item: card.members[0]!.item, targetId: card.id, commentDraft: formatAuthorComment(card),
 })));
+const correctionComment = computed(() => {
+  const item = selectedCorrection.value;
+  return item ? formatAuthorComment({
+    summary: item.summary, affectedVersions: item.affectedVersions, members: [{ item }],
+  }) : '';
+});
 
 function onFindingCardClick(finding: Finding) {
   if (window.getSelection()?.isCollapsed !== false) void locateFinding(finding);
@@ -62,6 +70,7 @@ function onFindingCardClick(finding: Finding) {
         <p class="field-label">修改建议</p>
         <pre>{{ selectedCorrection.suggestion }}</pre>
         <a v-if="safeLink(selectedCorrection.evidenceUrl)" :href="safeLink(selectedCorrection.evidenceUrl)" target="_blank" rel="noopener noreferrer">查看参考来源 ↗</a>
+        <AuthorComment :key="selectedCorrection.id" :draft="correctionComment" />
       </article>
 
       <details>
@@ -103,7 +112,7 @@ function onFindingCardClick(finding: Finding) {
           <p>{{ confirmationStatus }}</p>
           <button class="reload" type="button" @click="refreshConfirmations">重试读取确认</button>
         </div>
-        <article v-for="{ item, targetId, grouped, members, suggestion, summary, affectedVersions } in findingCards"
+        <article v-for="{ item, targetId, grouped, members, suggestion, summary, affectedVersions, commentDraft } in findingCards"
           :key="grouped ? targetId : item.id ?? targetId"
           class="card finding-card" @click="onFindingCardClick(item)">
           <button class="item link finding-title" type="button" :aria-label="'定位原文：' + summary"
@@ -136,6 +145,7 @@ function onFindingCardClick(finding: Finding) {
             </div>
             <p v-if="confirmationErrors[targetId]" class="field-label" role="status">{{ confirmationErrors[targetId] }}</p>
           </div>
+          <AuthorComment :draft="commentDraft" />
         </article>
       </section>
     </template>

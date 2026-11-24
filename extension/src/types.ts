@@ -32,6 +32,7 @@ export interface Finding {
   suggestion: string;
   evidenceUrl: string;
   followAlong?: string | null;
+  authorSuggestion?: string | null;
   evidenceQuote?: string | null;
 }
 

@@ -69,6 +69,7 @@ class ReviewedFinding(BaseModel):
     summary: str = Field(min_length=1, max_length=1000)
     affectedVersions: str = Field(min_length=1, max_length=200)
     suggestion: str = Field(min_length=1, max_length=2000)
+    authorSuggestion: str | None = None
     followAlong: str | None = None
     evidenceQuote: str | None = None
     issueCode: str = ""
@@ -83,7 +84,7 @@ class ReviewedFinding(BaseModel):
         except ValidationError:
             return None
 
-    @field_validator("followAlong", "evidenceQuote", mode="before")
+    @field_validator("followAlong", "evidenceQuote", "authorSuggestion", mode="before")
     @classmethod
     def usable_card_text(cls, value, info):
         limit = 160 if info.field_name == "followAlong" else 400
@@ -152,13 +153,14 @@ articleOpening 提供文章背景，previousContext 和 followingContext 提供�
 优先采用项目维护者发布的文档、更新日志和仓库资料，其余资料根据内容、出处和具体程度判断。区分下载正文、搜索摘要和用户提供材料，不能把摘要说成已读取的全文。
 确认问题时引用实际存在于这个候选的 sources 中、最能支持结论的 sourceId。说明具体版本和条件，区分弃用仍可用与已移除。
 给出有根据的简明改法，保留原有示例的行为，不能确定改法时提示查看来源中的迁移说明。不要声称运行过代码。
+suggestion 面向跟做教程的读者。authorSuggestion 单独给出可以发给作者的原帖修订建议，用一两句话说清该更新哪段示例、补充哪条版本说明。若旧写法有明确的适用环境，可以建议保留示例并注明条件。只用本次来源支持的改法和版本信息，不添加问候、链接或个人试用经历。证据无法支持具体修订时填 null。
 可选 followAlong 用一句话告诉读者在哪个环境能继续或何时要改，例：「使用 pandas 2.0 及以上时，先替换这一行。」不要假定读者已安装什么，也不要推断整篇教程可用。能从所选来源直接摘出支持版本或改法的原句时，填入 evidenceQuote，逐字摘录，不翻译。
 issueCode 用小写英文写成「完整技术对象:变化类型:版本边界」，例如 pandas.dataframe.append:removed:2.0。候选有 previousIssue 时，用当前正文和本次查到的来源独立判断。只有能确认是同一版本问题才沿用其 issueCode。重叠候选涉及同一问题时优先使用历史候选，只返回一条。
 当来源明确支持可复用的 API 迁移时，可填 migration。original 是原文中的旧 API。target 是新 API 的稳定英文标识，可加冒号标注会影响行为的调用方式，例如 pandas.concat:rows。replacement 给出适用于该组的完整改法，保留原变量及实参，并写清必要导入。scope 用不带空格的小写英文给出适用版本及条件。附上来源中实际支持该改法的逐字 evidenceQuote。不同操作、不同适用条件应填写不同的 target 或 scope。无明确证据或无法统一改法时填 null。
 只有 previousIssue 且当次依据明确表明原写法在正文的相同条件下仍然有效时，才在 stillValid 列出 candidate、sourceId 和逐字的 evidenceQuote。条件不明或资料不足时省略这条结论。
 needsUpdate 必须为布尔值。原用法有效的疑点可直接跳过，或只返回 candidate 和 needsUpdate: false，不附修改建议。
 对仍缺少足够资料的疑点跳过并令 insufficientEvidence 为 true。
-只返回 JSON {"findings":[{"candidate":0,"needsUpdate":true,"sourceId":"...","summary":"...","affectedVersions":"...","suggestion":"...","issueCode":"library.symbol:removed:2.0","migration":null,"followAlong":null,"evidenceQuote":null}],"insufficientEvidence":false,"stillValid":[]}。"""
+只返回 JSON {"findings":[{"candidate":0,"needsUpdate":true,"sourceId":"...","summary":"...","affectedVersions":"...","suggestion":"...","authorSuggestion":null,"issueCode":"library.symbol:removed:2.0","migration":null,"followAlong":null,"evidenceQuote":null}],"insufficientEvidence":false,"stillValid":[]}。"""
 
 
 def article_windows(text: str):
@@ -440,11 +442,18 @@ def materialize_review(review: Review, candidates: list[ReviewCandidate], source
                                                   "开始和结束计时应使用同一个函数。")
         summary = "Python 3.8 移除了 time.clock()" if clock_replacement else item.summary
         affected_versions = "Python 3.8 及以上" if clock_replacement else item.affectedVersions
+        author_suggestion = item.authorSuggestion
+        if clock_replacement:
+            author_suggestion = ("建议在教程的计时示例旁注明 Python 3.8 起移除了 time.clock()，"
+                                 f"并将同一示例里的起止计时统一更新为 time.{clock_replacement}()。")
         if selenium_locator:
             summary = "Selenium Python 4.3.0 移除了 find_element_by_id()"
             affected_versions = "Selenium Python 4.3.0 及以上"
+            author_suggestion = ("建议在教程中注明 Selenium Python 4.3.0 起移除了 find_element_by_id()，"
+                                 "并更新定位示例，补充 By 的导入和 find_element(By.ID, id) 的写法。")
         finding = Finding(segmentId=segment_id, offset=offset, quote=suspect.quote, summary=summary,
                           affectedVersions=affected_versions, suggestion=item.suggestion, evidenceUrl=source.url,
+                          authorSuggestion=author_suggestion if author_suggestion != item.suggestion.strip() else None,
                           followAlong=item.followAlong, evidenceQuote=evidence_quote)
         position += start
         issue_code = item.issueCode or identity("query:", [normalized(suspect.question).casefold(),

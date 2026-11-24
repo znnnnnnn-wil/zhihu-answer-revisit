@@ -47,6 +47,7 @@ class Finding(BaseModel):
     summary: str = Field(min_length=1, max_length=1000)
     affectedVersions: str = Field(min_length=1, max_length=200)
     suggestion: str = Field(min_length=1, max_length=2000)
+    authorSuggestion: str | None = Field(default=None, max_length=400)
     evidenceUrl: HttpUrl
     followAlong: str | None = Field(default=None, max_length=160)
     evidenceQuote: str | None = Field(default=None, max_length=400)
