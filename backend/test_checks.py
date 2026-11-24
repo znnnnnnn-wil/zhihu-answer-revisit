@@ -87,6 +87,7 @@ class CheckTests(unittest.TestCase):
         verdict = {"candidate": 0, "needsUpdate": True, "sourceId": make_record(source, "search").id,
                    "summary": "旧元素定位方法已移除", "affectedVersions": "Selenium 4.3+",
                    "suggestion": "使用 driver.find_element(By.ID, 'submit')，导入 By。",
+                   "authorSuggestion": " 建议在教程示例中补充 By 的导入，更新元素定位这一行，并标注 Selenium 4.3+ 的适用条件。 ",
                    "followAlong": "使用 Selenium 4.3 及以上时，先替换这一行。",
                    "evidenceQuote": "Older locator methods were removed."}
         self.classify.side_effect = [
@@ -101,6 +102,8 @@ class CheckTests(unittest.TestCase):
         finding = state["findings"][0]
         self.assertEqual((finding["quote"], finding["offset"]), (quote, body.index(quote) + 1))
         self.assertEqual(finding["evidenceUrl"], str(source.url))
+        self.assertEqual(finding["suggestion"], verdict["suggestion"])
+        self.assertEqual(finding["authorSuggestion"], verdict["authorSuggestion"].strip())
         self.assertEqual(finding["followAlong"], verdict["followAlong"])
         self.assertEqual(finding["evidenceQuote"], source.excerpt)
         self.assertEqual([call.args[2] for call in self.classify.call_args_list], ["fixture", "reviewer"])
@@ -209,6 +212,7 @@ class CheckTests(unittest.TestCase):
             return {"findings": [{"candidate": index, "needsUpdate": True, "sourceId": make_record(source, "search").id,
                                   "summary": "DataFrame.append 已移除", "affectedVersions": "pandas 2.0+",
                                   "suggestion": "改用 pd.concat", "followAlong": ["不是字符串"],
+                                  "authorSuggestion": ["不是字符串"] if index == 0 else "改用 pd.concat",
                                   "evidenceQuote": "来源里没有这句。"} for index in (0, 2)], "insufficientEvidence": False}
         self.classify.side_effect = model
         with patch.dict(llm.os.environ, {"ZHIHU_ACCESS_SECRET": "fixture"}):
@@ -216,6 +220,7 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(state["phase"], "completed")
         for finding in state["findings"]:
             self.assertIsNone(finding["followAlong"])
+            self.assertIsNone(finding["authorSuggestion"])
             self.assertIsNone(finding["evidenceQuote"])
         self.assertEqual([item["segmentId"] for item in state["findings"]], ["first", "last"])
         self.assertEqual(state["groups"], [])
@@ -300,6 +305,7 @@ class CheckTests(unittest.TestCase):
                 {"candidate": row["candidate"], "needsUpdate": True, "sourceId": row["sources"][0]["id"],
                  "summary": f"计时写法 {row['candidate']} 需要更新", "affectedVersions": "Python 3.8+",
                  "issueCode": row.get("previousIssue", {}).get("issueCode", ""),
+                 "authorSuggestion": "建议作者切换到 time.process_time()。",
                  "suggestion": f"改为 {row['quote'].split(' = ')[0]} = time.perf_counter()"}
                 for row in data["candidates"]
             ], "insufficientEvidence": False}
@@ -314,6 +320,8 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(group["findingIds"], [item["id"] for item in state["findings"]])
         self.assertEqual(group["summary"], "Python 3.8 移除了 time.clock()")
         self.assertIn("time.perf_counter()", group["suggestion"])
+        author_advice, = {item["authorSuggestion"] for item in state["findings"]}
+        self.assertIn("起止计时统一更新为 time.perf_counter()", author_advice)
 
         first_position = body.index(start)
         history = ProblemSnapshot(key="prior-clock", quote=start, before=body[:first_position], after="\ncopy(data)",
