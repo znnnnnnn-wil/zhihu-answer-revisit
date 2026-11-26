@@ -107,7 +107,7 @@ function onFindingCardClick(finding: Finding) {
       </details>
 
       <section v-if="findingCards.length">
-        <h2>版本提醒</h2>
+        <h2>错误提醒</h2>
         <div v-if="confirmationStatus" class="notice" role="status">
           <p>{{ confirmationStatus }}</p>
           <button class="reload" type="button" @click="refreshConfirmations">重试读取确认</button>
