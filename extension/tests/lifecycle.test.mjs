@@ -48,6 +48,23 @@ test('卸载后丢弃迟到的检查和诊断结果，不再触发页面请求',
   assert.equal(requests, 0);
 });
 
+test('在同一篇文章切换服务后，侧栏只显示当前检查状态', async () => {
+  const h = harness();
+  const panel = await view('entrypoints/sidepanel/App.vue', h);
+  panel.status.value = '上一次检查失败。';
+  const send = h.browser.tabs.sendMessage;
+  h.browser.tabs.sendMessage = async (tabId, message) => message.type === 'check-state'
+    ? { url, serviceUrl: B, state: { phase: 'completed', findings: [], checked: 1, total: 1 } }
+    : send(tabId, message);
+
+  h.change(B);
+  await flush();
+
+  assert.equal(panel.page.value.url, url);
+  assert.equal(panel.status.value, '');
+  assert.equal(panel.checkStatus.value, '检查已完成，暂未发现需要更新的步骤。');
+});
+
 test('独立诊断模块的公开接口可单独挂载，重启检查不取消诊断', async () => {
   const h = harness();
   const { usePageSession } = load('src/sidepanel/use-page-session.ts', { 'wxt/browser': { browser: h.browser } });

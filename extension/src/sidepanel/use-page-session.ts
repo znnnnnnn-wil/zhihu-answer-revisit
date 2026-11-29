@@ -22,7 +22,7 @@ function describeCheck(state?: CheckState): string {
     case 'classifying': return '正在判断这篇内容是否为教程…';
     case 'checking': return ['初筛超时，正在分段补查…', '正文较长，正在分段核对…'].includes(state.message || '')
       ? state.message || '' : '正在查找资料并核对内容…';
-    case 'skipped': return '已跳过自动版本检查，你可以手动检查教程版本。';
+    case 'skipped': return '已跳过自动检查，你可以手动点击「检查文章错误」。';
     case 'stopped': return state.findings.length ? '已停止检查，保留已找到的版本提醒。' : '已停止检查。';
     case 'failed': return state.message || '检查未完成，请重试。';
     case 'completed': {
@@ -250,7 +250,7 @@ export function usePageSession(client = browser) {
     refreshNumber++;
     reset();
     serviceUrl.value = '';
-    status.value = '服务地址已切换，请重新核查内容。';
+    status.value = '';
     void refresh();
   };
 
