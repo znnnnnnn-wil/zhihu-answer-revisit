@@ -365,7 +365,7 @@ test('切换服务后丢弃晚到的分析、分享和原文标记消息', async
   sharing.resolve({ correction });
   await shared;
   assert.equal(state.sharedFindings.value.size, 0);
-  assert.match(state.status.value, /已切换/);
+  assert.equal(state.status.value, '');
 });
 
 test('切换时挂起的原文勘误选择不能重新出现', async () => {
